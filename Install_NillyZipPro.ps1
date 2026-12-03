@@ -32,7 +32,7 @@ if ($needBuild) {
     if (-not (Test-Path $csc)) { throw 'Δεν βρέθηκε ο .NET Framework 4.x C# compiler (csc.exe).' }
     Write-Host '  [1/3] Μεταγλώττιση NillyZipPro.exe (Native Windows Archive Manager)...' -ForegroundColor Yellow
     $cscArgs = @(
-        '/nologo', '/target:winexe', '/optimize+', '/utf8output', '/platform:anycpu', "/out:$exePath",
+        '/nologo', '/target:winexe', '/optimize+', '/debug-', '/filealign:512', '/utf8output', '/platform:anycpu', "/out:$exePath",
         '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
         '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll'
     )
@@ -94,12 +94,19 @@ foreach ($e in $exts) {
     Set-ItemProperty -Path "$exCtx\command" -Name '(Default)' -Value $extHereCmd
 }
 
-# Right-click "Συμπίεση σε .ZIP (NillyZip Pro)" on files & folders (use reg.exe so literal '*' never expands as wildcard!)
+# Right-click "Συμπίεση σε .ZIP (NillyZip Pro)" on files & folders (use .NET Registry API so literal '*' never expands & quotes around %1 stay intact!)
 foreach ($cls in @('*', 'Directory')) {
-    $rKey = "HKCU\Software\Classes\$cls\shell\NillyZipCompress"
-    & reg.exe add $rKey /ve /d "Συμπίεση σε .ZIP (NillyZip Pro)" /f | Out-Null
-    & reg.exe add $rKey /v "Icon" /d "$iconRef" /f | Out-Null
-    & reg.exe add "$rKey\command" /ve /d "$compCmd" /f | Out-Null
+    $subPath = "Software\Classes\$cls\shell\NillyZipCompress"
+    $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subPath)
+    try {
+        $k.SetValue('', 'Συμπίεση σε .ZIP (NillyZip Pro)', [Microsoft.Win32.RegistryValueKind]::String)
+        $k.SetValue('Icon', $iconRef, [Microsoft.Win32.RegistryValueKind]::String)
+        $k.SetValue('MultiSelectModel', 'Player', [Microsoft.Win32.RegistryValueKind]::String)
+    } finally { $k.Close() }
+    $kc = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$subPath\command")
+    try {
+        $kc.SetValue('', $compCmd, [Microsoft.Win32.RegistryValueKind]::String)
+    } finally { $kc.Close() }
 }
 
 New-Item -Path 'HKCU:\Software\RegisteredApplications' -Force | Out-Null

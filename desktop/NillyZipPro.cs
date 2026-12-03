@@ -1,5 +1,5 @@
 // ============================================================================
-// NillyZip Pro v1.2.3 — Ultra-Light Native Archive Manager for Windows 10/11
+// NillyZip Pro v1.2.6 — Ultra-Light Native Archive Manager for Windows 10/11
 // created by Nilly graphics (Sotiris Christos) — https://nillygraphics.com/
 // Strictly C# 5 compatible (.NET Framework 4.x csc.exe — 0 external DLLs)
 // Native ZIP + Windows 11 libarchive (RAR, 7Z, TAR, GZ, XZ, BZ2, ZST, CAB)
@@ -28,8 +28,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("NillyZip Pro")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Nilly graphics (Sotiris Christos) — https://nillygraphics.com/")]
 [assembly: AssemblyTrademark("Nilly graphics / Nillygraphics — Sotiris Christos")]
-[assembly: AssemblyVersion("1.2.5.0")]
-[assembly: AssemblyFileVersion("1.2.5.0")]
+[assembly: AssemblyVersion("1.2.6.0")]
+[assembly: AssemblyFileVersion("1.2.6.0")]
 
 namespace NillyZipPro
 {
@@ -41,8 +41,24 @@ namespace NillyZipPro
         [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int sz);
         [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll")] private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr minSize, IntPtr maxSize);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool CreateHardLink(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        public static void EnableLongPaths()
+        {
+            try
+            {
+                Type t = Type.GetType("System.AppContext");
+                if (t == null) return;
+                MethodInfo m = t.GetMethod("SetSwitch", new Type[] { typeof(string), typeof(bool) });
+                if (m == null) return;
+                m.Invoke(null, new object[] { "Switch.System.IO.UseLegacyPathHandling", false });
+                m.Invoke(null, new object[] { "Switch.System.IO.BlockLongPaths", false });
+            }
+            catch { }
+        }
 
         public static void SetDarkTitlebar(IntPtr hwnd, bool dark)
         {
@@ -516,29 +532,156 @@ namespace NillyZipPro
             return false;
         }
 
+        private sealed class SourceEntry
+        {
+            public string SourcePath;
+            public string EntryName;
+            public bool IsDir;
+        }
+
+        public static string NormalizeInputPath(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string full = Path.GetFullPath(raw.Trim());
+            string root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root) && full.Equals(root, StringComparison.OrdinalIgnoreCase))
+                return root;
+            return full.TrimEnd('\\', '/');
+        }
+
+        public static string GetArchiveFormatExtension(string path)
+        {
+            string s = path ?? "";
+            string[] multi = new string[] { ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst" };
+            for (int i = 0; i < multi.Length; i++)
+                if (s.EndsWith(multi[i], StringComparison.OrdinalIgnoreCase))
+                    return multi[i];
+            return Path.GetExtension(s);
+        }
+
+        public static string BuildDefaultArchivePath(string[] sources, string ext, bool avoidExisting)
+        {
+            if (string.IsNullOrEmpty(ext)) ext = ".zip";
+            string first = (sources != null && sources.Length > 0) ? NormalizeInputPath(sources[0]) : null;
+            string parent = !string.IsNullOrEmpty(first) ? Path.GetDirectoryName(first) : null;
+            if (string.IsNullOrEmpty(parent))
+                parent = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+
+            // If sources sit directly on the system drive root (e.g. C:\), avoid Access Denied when non-elevated
+            string sysRoot = Path.GetPathRoot(Environment.SystemDirectory);
+            if (!string.IsNullOrEmpty(sysRoot) && parent.Equals(sysRoot, StringComparison.OrdinalIgnoreCase))
+                parent = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+
+            string stem;
+            if (sources != null && sources.Length == 1 && !string.IsNullOrEmpty(first))
+            {
+                stem = Directory.Exists(first) ? Path.GetFileName(first) : Path.GetFileNameWithoutExtension(first);
+            }
+            else
+            {
+                string parentName = Path.GetFileName(parent.TrimEnd('\\', '/'));
+                stem = string.IsNullOrEmpty(parentName) ? "archive" : (parentName + "_archive");
+            }
+            if (string.IsNullOrEmpty(stem)) stem = "archive";
+
+            string outPath = Path.Combine(parent, stem + ext);
+            if (avoidExisting)
+            {
+                int n = 2;
+                while (File.Exists(outPath))
+                    outPath = Path.Combine(parent, stem + "_" + (n++) + ext);
+            }
+            return outPath;
+        }
+
+        private static string MakeUniqueEntryName(string desired, HashSet<string> used, bool isDir)
+        {
+            if (isDir)
+            {
+                string d = desired.TrimEnd('/') + "/";
+                return used.Add(d) ? d : null;
+            }
+            if (used.Add(desired)) return desired;
+            int sl = desired.LastIndexOf('/');
+            string dirPart = sl >= 0 ? desired.Substring(0, sl + 1) : "";
+            string filePart = sl >= 0 ? desired.Substring(sl + 1) : desired;
+            string stem = Path.GetFileNameWithoutExtension(filePart);
+            string ext = Path.GetExtension(filePart);
+            int idx = 2;
+            string candidate;
+            do
+            {
+                candidate = dirPart + stem + " (" + (idx++) + ")" + ext;
+            } while (!used.Add(candidate));
+            return candidate;
+        }
+
+        private static void WriteFileToZipEntry(ZipArchive arch, string srcFile, string entryName, CompressionLevel level, byte[] sharedBuf)
+        {
+            FileStream inFs = null;
+            try
+            {
+                inFs = new FileStream(srcFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (Exception ex)
+            {
+                throw new IOException("Αδυναμία ανάγνωσης «" + Path.GetFileName(srcFile) + "»: " + ex.Message, ex);
+            }
+
+            using (inFs)
+            {
+                ZipArchiveEntry entry = arch.CreateEntry(entryName, level);
+                try
+                {
+                    DateTime lw = File.GetLastWriteTime(srcFile);
+                    if (lw.Year < 1980) lw = new DateTime(1980, 1, 1, 0, 0, 0);
+                    else if (lw.Year > 2107) lw = new DateTime(2107, 12, 31, 23, 59, 58);
+                    entry.LastWriteTime = lw;
+                }
+                catch { }
+                using (Stream outStream = entry.Open())
+                {
+                    int read;
+                    while ((read = inFs.Read(sharedBuf, 0, sharedBuf.Length)) > 0)
+                        outStream.Write(sharedBuf, 0, read);
+                }
+            }
+        }
+
         public static void CreateZipFromPaths(string zipOutPath, string[] inputPaths, CompressionLevel level, Action<int, int, string> onProgress)
         {
-            List<KeyValuePair<string, string>> pairs = CollectSourceFiles(inputPaths);
-            if (pairs.Count == 0) throw new InvalidOperationException("Δεν επιλέχθηκαν αρχεία για συμπίεση.");
+            if (string.IsNullOrWhiteSpace(zipOutPath))
+                throw new InvalidOperationException("Δεν ορίστηκε αρχείο προορισμού.");
 
-            string tmp = zipOutPath + ".nillytmp";
+            string fullOut = Path.GetFullPath(zipOutPath);
+            string outDir = Path.GetDirectoryName(fullOut);
+            if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+
+            string tmp = fullOut + "." + Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N").Substring(0, 6) + ".nillytmp";
+            List<SourceEntry> entries = CollectSourceEntries(inputPaths, fullOut, tmp);
+            if (entries.Count == 0) throw new InvalidOperationException("Δεν επιλέχθηκαν αρχεία για συμπίεση.");
+
             if (File.Exists(tmp)) File.Delete(tmp);
             try
             {
-                using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.ReadWrite))
+                byte[] sharedBuf = new byte[65536];
+                using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
                 using (ZipArchive arch = new ZipArchive(fs, ZipArchiveMode.Create))
                 {
-                    for (int i = 0; i < pairs.Count; i++)
+                    for (int i = 0; i < entries.Count; i++)
                     {
-                        string srcFile = pairs[i].Key;
-                        string entryName = pairs[i].Value;
-                        arch.CreateEntryFromFile(srcFile, entryName, level);
-                        if (onProgress != null && (i % 5 == 0 || i == pairs.Count - 1))
-                            onProgress(i + 1, pairs.Count, entryName);
+                        SourceEntry se = entries[i];
+                        if (se.IsDir)
+                            arch.CreateEntry(se.EntryName);
+                        else
+                            WriteFileToZipEntry(arch, se.SourcePath, se.EntryName, level, sharedBuf);
+
+                        if (onProgress != null && (i % 5 == 0 || i == entries.Count - 1))
+                            onProgress(i + 1, entries.Count, se.EntryName);
                     }
                 }
-                if (File.Exists(zipOutPath)) File.Delete(zipOutPath);
-                File.Move(tmp, zipOutPath);
+                if (File.Exists(fullOut)) File.Delete(fullOut);
+                File.Move(tmp, fullOut);
             }
             catch
             {
@@ -547,8 +690,78 @@ namespace NillyZipPro
             }
         }
 
+        private static bool HasNonAscii(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+                if (s[i] > 127) return true;
+            return false;
+        }
+
+        private static bool HasNonAsciiTree(List<string> paths, string outPath)
+        {
+            if (HasNonAscii(outPath)) return true;
+            for (int i = 0; i < paths.Count; i++)
+            {
+                string p = paths[i];
+                if (HasNonAscii(p)) return true;
+                if (Directory.Exists(p))
+                {
+                    Stack<string> st = new Stack<string>();
+                    st.Push(p);
+                    while (st.Count > 0)
+                    {
+                        string cur = st.Pop();
+                        string[] files = null;
+                        string[] dirs = null;
+                        try { files = Directory.GetFiles(cur); } catch { }
+                        try { dirs = Directory.GetDirectories(cur); } catch { }
+                        if (files != null)
+                        {
+                            for (int f = 0; f < files.Length; f++)
+                                if (HasNonAscii(files[f])) return true;
+                        }
+                        if (dirs != null)
+                        {
+                            for (int d = 0; d < dirs.Length; d++)
+                            {
+                                if (HasNonAscii(dirs[d])) return true;
+                                st.Push(dirs[d]);
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static void StageFileForTar(string src, string dst)
+        {
+            string parent = Path.GetDirectoryName(dst);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            if (File.Exists(dst)) File.Delete(dst);
+            if (Native.CreateHardLink(dst, src, IntPtr.Zero)) return;
+            using (FileStream inFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (FileStream outFs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+                inFs.CopyTo(outFs, 65536);
+        }
+
+        private static string UniqueLeafInDir(string dir, string leaf, HashSet<string> used)
+        {
+            if (used.Add(leaf)) return leaf;
+            string stem = Path.GetFileNameWithoutExtension(leaf);
+            string ext = Path.GetExtension(leaf);
+            int idx = 2;
+            string cand;
+            do { cand = stem + " (" + (idx++) + ")" + ext; } while (!used.Add(cand));
+            return cand;
+        }
+
         public static void CreateMultiFormatArchive(string outPath, string[] inputPaths, CompressionLevel level, Action<int, int, string> onProgress)
         {
+            if (string.IsNullOrWhiteSpace(outPath))
+                throw new InvalidOperationException("Δεν ορίστηκε αρχείο προορισμού.");
+
             if (IsNativeZip(outPath))
             {
                 CreateZipFromPaths(outPath, inputPaths, level, onProgress);
@@ -557,46 +770,167 @@ namespace NillyZipPro
             string tar = TarExePath;
             if (tar == null) throw new NotSupportedException("Δεν βρέθηκε το tar.exe των Windows 11.");
 
-            // Determine common base directory so paths inside archive stay clean & relative
-            string baseDir = Path.GetDirectoryName(Path.GetFullPath(inputPaths[0]));
-            StringBuilder args = new StringBuilder();
-            args.Append("-acf \"").Append(outPath).Append("\" -C \"").Append(baseDir).Append("\"");
-            for (int i = 0; i < inputPaths.Length; i++)
+            string fullOut = Path.GetFullPath(outPath);
+            string outDir = Path.GetDirectoryName(fullOut);
+            if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+
+            List<string> cleanInputs = new List<string>();
+            HashSet<string> seenInputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (inputPaths != null)
             {
-                string full = Path.GetFullPath(inputPaths[i]);
-                if (!Path.GetDirectoryName(full).Equals(baseDir, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("Για .7z / .tar.gz όλα τα αρχεία πρέπει να είναι στον ίδιο φάκελο.");
-                args.Append(" \"").Append(Path.GetFileName(full)).Append("\"");
-            }
-            if (onProgress != null) onProgress(1, 2, Path.GetFileName(outPath));
-            string stdout, stderr;
-            int code = RunProcess(tar, args.ToString(), baseDir, out stdout, out stderr);
-            if (code != 0)
-            {
-                bool hasNonAscii = false;
                 for (int i = 0; i < inputPaths.Length; i++)
-                    for (int c = 0; c < inputPaths[i].Length; c++)
-                        if (inputPaths[i][c] > 127) { hasNonAscii = true; break; }
-                if (hasNonAscii)
-                    throw new IOException("Το tar.exe των Windows δεν υποστηρίζει ελληνικά ονόματα αρχείων στη δημιουργία .7z/.tar σε μη-UTF8 locale.\r\nΔιάλεξε μορφή .ZIP για 100% πλήρη υποστήριξη ελληνικών!");
-                throw new IOException("Σφάλμα δημιουργίας αρχείου:\r\n" + stderr.Trim());
+                {
+                    string norm = NormalizeInputPath(inputPaths[i]);
+                    if (string.IsNullOrEmpty(norm)) continue;
+                    if (norm.Equals(fullOut, StringComparison.OrdinalIgnoreCase)) continue;
+                    if ((File.Exists(norm) || Directory.Exists(norm)) && seenInputs.Add(norm))
+                        cleanInputs.Add(norm);
+                }
             }
-            if (onProgress != null) onProgress(2, 2, "Ολοκληρώθηκε");
+            if (cleanInputs.Count == 0)
+                throw new InvalidOperationException("Δεν επιλέχθηκαν αρχεία για συμπίεση.");
+
+            // Windows bsdtar uses system ACP (e.g. 1252) and can crash/corrupt on Greek/Unicode paths when ACP != UTF-8
+            if (Encoding.Default.CodePage != 65001 && HasNonAsciiTree(cleanInputs, fullOut))
+                throw new IOException("Το tar.exe των Windows δεν υποστηρίζει ελληνικά ονόματα αρχείων στη δημιουργία .7z/.tar σε μη-UTF8 locale.\r\nΔιάλεξε μορφή .ZIP για 100% πλήρη υποστήριξη ελληνικών!");
+
+            string fmtExt = GetArchiveFormatExtension(fullOut);
+            if (string.IsNullOrEmpty(fmtExt)) fmtExt = ".7z";
+            string uid = Process.GetCurrentProcess().Id + "_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            string tmpOut = Path.Combine(outDir ?? Environment.CurrentDirectory, ".nillytmp_" + uid + fmtExt);
+            string listPath = Path.Combine(Path.GetTempPath(), "nillyzip_list_" + uid + ".txt");
+            string stageDir = null;
+
+            try
+            {
+                // Check if all inputs share the exact same non-root directory (zero staging needed!)
+                string commonDir = Path.GetDirectoryName(cleanInputs[0]);
+                bool canDirect = !string.IsNullOrEmpty(commonDir) && !commonDir.Equals(Path.GetPathRoot(commonDir), StringComparison.OrdinalIgnoreCase);
+                HashSet<string> directNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                List<string> relItems = new List<string>();
+
+                if (canDirect)
+                {
+                    for (int i = 0; i < cleanInputs.Count; i++)
+                    {
+                        string par = Path.GetDirectoryName(cleanInputs[i]);
+                        string leaf = Path.GetFileName(cleanInputs[i]);
+                        if (string.IsNullOrEmpty(par) || !par.Equals(commonDir, StringComparison.OrdinalIgnoreCase) ||
+                            string.IsNullOrEmpty(leaf) || !directNames.Add(leaf))
+                        {
+                            canDirect = false;
+                            break;
+                        }
+                        relItems.Add(leaf);
+                    }
+                }
+
+                string tarWorkDir;
+                if (canDirect)
+                {
+                    tarWorkDir = commonDir;
+                }
+                else
+                {
+                    stageDir = Path.Combine(Path.GetTempPath(), "nillyzip_stage_" + uid);
+                    Directory.CreateDirectory(stageDir);
+                    relItems.Clear();
+                    HashSet<string> stagedTop = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    for (int i = 0; i < cleanInputs.Count; i++)
+                    {
+                        string src = cleanInputs[i];
+                        if (File.Exists(src))
+                        {
+                            string leaf = UniqueLeafInDir(stageDir, Path.GetFileName(src), stagedTop);
+                            StageFileForTar(src, Path.Combine(stageDir, leaf));
+                            relItems.Add(leaf);
+                        }
+                        else if (Directory.Exists(src))
+                        {
+                            string baseLeaf = Path.GetFileName(src.TrimEnd('\\', '/'));
+                            if (string.IsNullOrEmpty(baseLeaf)) baseLeaf = "root";
+                            string topName = UniqueLeafInDir(stageDir, baseLeaf, stagedTop);
+                            string dstRoot = Path.Combine(stageDir, topName);
+                            Directory.CreateDirectory(dstRoot);
+                            string srcPrefix = src.TrimEnd('\\') + "\\";
+
+                            Stack<string> st = new Stack<string>();
+                            st.Push(src);
+                            while (st.Count > 0)
+                            {
+                                string cur = st.Pop();
+                                string[] subDirs = Directory.GetDirectories(cur);
+                                for (int d = 0; d < subDirs.Length; d++)
+                                {
+                                    string relD = subDirs[d].Substring(srcPrefix.Length);
+                                    Directory.CreateDirectory(Path.Combine(dstRoot, relD));
+                                    st.Push(subDirs[d]);
+                                }
+                                string[] subFiles = Directory.GetFiles(cur);
+                                for (int f = 0; f < subFiles.Length; f++)
+                                {
+                                    string sf = Path.GetFullPath(subFiles[f]);
+                                    if (sf.Equals(fullOut, StringComparison.OrdinalIgnoreCase) || sf.Equals(tmpOut, StringComparison.OrdinalIgnoreCase))
+                                        continue;
+                                    string relF = sf.Substring(srcPrefix.Length);
+                                    StageFileForTar(sf, Path.Combine(dstRoot, relF));
+                                }
+                            }
+                            relItems.Add(topName);
+                        }
+                    }
+                    tarWorkDir = stageDir;
+                }
+
+                // Pass file list via -T so hundreds/thousands of files never exceed Windows 32KB CLI limit
+                StringBuilder listSb = new StringBuilder();
+                for (int i = 0; i < relItems.Count; i++)
+                    listSb.Append(relItems[i]).Append('\n');
+                File.WriteAllText(listPath, listSb.ToString(), new UTF8Encoding(false));
+
+                if (onProgress != null) onProgress(1, 2, Path.GetFileName(fullOut));
+                string safeBase = tarWorkDir.TrimEnd('\\');
+                string args = "-acf \"" + tmpOut + "\" -C \"" + safeBase + "\" -T \"" + listPath + "\"";
+                string stdout, stderr;
+                int code = RunProcess(tar, args, safeBase, out stdout, out stderr);
+                if (code != 0 || !File.Exists(tmpOut))
+                {
+                    string msg = string.IsNullOrWhiteSpace(stderr) ? ("Κωδικός εξόδου tar.exe: " + code) : stderr.Trim();
+                    throw new IOException("Σφάλμα δημιουργίας αρχείου:\r\n" + msg);
+                }
+
+                if (File.Exists(fullOut)) File.Delete(fullOut);
+                File.Move(tmpOut, fullOut);
+                if (onProgress != null) onProgress(2, 2, "Ολοκληρώθηκε");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+                try { if (File.Exists(listPath)) File.Delete(listPath); } catch { }
+                try { if (!string.IsNullOrEmpty(stageDir) && Directory.Exists(stageDir)) Directory.Delete(stageDir, true); } catch { }
+            }
         }
 
         public static int AddFilesToZip(string zipPath, string[] inputPaths, string targetPrefix, CompressionLevel level)
         {
-            List<KeyValuePair<string, string>> pairs = CollectSourceFiles(inputPaths);
+            string fullZip = Path.GetFullPath(zipPath);
+            List<SourceEntry> entries = CollectSourceEntries(inputPaths, fullZip, null);
             int added = 0;
             string pref = string.IsNullOrEmpty(targetPrefix) ? "" : (targetPrefix.Trim('/') + "/");
-            using (ZipArchive arch = ZipFile.Open(zipPath, ZipArchiveMode.Update))
+            byte[] sharedBuf = new byte[65536];
+            using (ZipArchive arch = ZipFile.Open(fullZip, ZipArchiveMode.Update))
             {
-                for (int i = 0; i < pairs.Count; i++)
+                for (int i = 0; i < entries.Count; i++)
                 {
-                    string entryName = pref + pairs[i].Value;
+                    SourceEntry se = entries[i];
+                    string entryName = pref + se.EntryName;
                     ZipArchiveEntry existing = arch.GetEntry(entryName);
                     if (existing != null) existing.Delete();
-                    arch.CreateEntryFromFile(pairs[i].Key, entryName, level);
+                    if (se.IsDir)
+                        arch.CreateEntry(entryName);
+                    else
+                        WriteFileToZipEntry(arch, se.SourcePath, entryName, level, sharedBuf);
                     added++;
                 }
             }
@@ -680,25 +1014,80 @@ namespace NillyZipPro
                 return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
         }
 
-        private static List<KeyValuePair<string, string>> CollectSourceFiles(string[] inputPaths)
+        private static List<SourceEntry> CollectSourceEntries(string[] inputPaths, string excludeFullPath1, string excludeFullPath2)
         {
-            List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
+            List<SourceEntry> list = new List<SourceEntry>();
+            if (inputPaths == null || inputPaths.Length == 0) return list;
+
+            HashSet<string> seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> usedEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> usedRootDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             for (int i = 0; i < inputPaths.Length; i++)
             {
-                string p = inputPaths[i];
-                if (File.Exists(p))
+                string norm = NormalizeInputPath(inputPaths[i]);
+                if (string.IsNullOrEmpty(norm)) continue;
+                if (!seenSources.Add(norm)) continue;
+
+                if (File.Exists(norm))
                 {
-                    list.Add(new KeyValuePair<string, string>(p, Path.GetFileName(p)));
+                    if (!string.IsNullOrEmpty(excludeFullPath1) && norm.Equals(excludeFullPath1, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.IsNullOrEmpty(excludeFullPath2) && norm.Equals(excludeFullPath2, StringComparison.OrdinalIgnoreCase)) continue;
+                    string entryName = MakeUniqueEntryName(Path.GetFileName(norm), usedEntries, false);
+                    list.Add(new SourceEntry { SourcePath = norm, EntryName = entryName, IsDir = false });
                 }
-                else if (Directory.Exists(p))
+                else if (Directory.Exists(norm))
                 {
-                    string rootName = Path.GetFileName(p.TrimEnd('\\', '/'));
-                    string fullDir = Path.GetFullPath(p).TrimEnd('\\') + "\\";
-                    string[] files = Directory.GetFiles(p, "*", SearchOption.AllDirectories);
-                    for (int f = 0; f < files.Length; f++)
+                    string baseRootName = Path.GetFileName(norm.TrimEnd('\\', '/'));
+                    string rootPrefix = "";
+                    if (!string.IsNullOrEmpty(baseRootName))
                     {
-                        string rel = files[f].Substring(fullDir.Length).Replace('\\', '/');
-                        list.Add(new KeyValuePair<string, string>(files[f], rootName + "/" + rel));
+                        string uniqueRoot = baseRootName;
+                        int rIdx = 2;
+                        while (!usedRootDirs.Add(uniqueRoot))
+                            uniqueRoot = baseRootName + " (" + (rIdx++) + ")";
+                        rootPrefix = uniqueRoot + "/";
+                    }
+
+                    string fullDirPrefix = norm.TrimEnd('\\') + "\\";
+                    Stack<string> dirs = new Stack<string>();
+                    dirs.Push(norm);
+
+                    while (dirs.Count > 0)
+                    {
+                        string curDir = dirs.Pop();
+                        string[] subDirs = Directory.GetDirectories(curDir);
+                        string[] subFiles = Directory.GetFiles(curDir);
+
+                        int addedFilesHere = 0;
+                        for (int f = 0; f < subFiles.Length; f++)
+                        {
+                            string sf = Path.GetFullPath(subFiles[f]);
+                            if (!string.IsNullOrEmpty(excludeFullPath1) && sf.Equals(excludeFullPath1, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (!string.IsNullOrEmpty(excludeFullPath2) && sf.Equals(excludeFullPath2, StringComparison.OrdinalIgnoreCase)) continue;
+                            string rel = sf.Substring(fullDirPrefix.Length).Replace('\\', '/');
+                            string entryName = MakeUniqueEntryName(rootPrefix + rel, usedEntries, false);
+                            list.Add(new SourceEntry { SourcePath = sf, EntryName = entryName, IsDir = false });
+                            addedFilesHere++;
+                        }
+
+                        if (subDirs.Length == 0 && addedFilesHere == 0)
+                        {
+                            string relDir = curDir.Equals(norm, StringComparison.OrdinalIgnoreCase)
+                                ? rootPrefix.TrimEnd('/')
+                                : (rootPrefix + curDir.Substring(fullDirPrefix.Length).Replace('\\', '/'));
+                            if (!string.IsNullOrEmpty(relDir))
+                            {
+                                string dirEntry = MakeUniqueEntryName(relDir, usedEntries, true);
+                                if (dirEntry != null)
+                                    list.Add(new SourceEntry { SourcePath = curDir, EntryName = dirEntry, IsDir = true });
+                            }
+                        }
+                        else
+                        {
+                            for (int d = subDirs.Length - 1; d >= 0; d--)
+                                dirs.Push(Path.GetFullPath(subDirs[d]).TrimEnd('\\'));
+                        }
                     }
                 }
             }
@@ -710,15 +1099,20 @@ namespace NillyZipPro
             if (ex == null) return "Άγνωστο σφάλμα.";
             string raw = (ex.Message ?? "").Trim();
             string low = raw.ToLowerInvariant();
+            string fileHint = "";
+            int q1 = raw.IndexOf('«');
+            int q2 = q1 >= 0 ? raw.IndexOf('»', q1 + 1) : -1;
+            if (q1 >= 0 && q2 > q1) fileHint = " (" + raw.Substring(q1, q2 - q1 + 1) + ")";
+
             if (low.Contains("encrypt") || low.Contains("password") || low.Contains("passphrase") ||
                 low.Contains("unsupported compression method") || low.Contains("decryption"))
                 return "Το αρχείο προστατεύεται με κωδικό πρόσβασης (κρυπτογραφημένο ZIP/RAR/7Z).\r\nΠρος το παρόν δεν υποστηρίζεται αποσυμπίεση αρχείων με κωδικό.";
-            if (ex is UnauthorizedAccessException || low.Contains("access to the path") || low.Contains("access is denied"))
-                return "Δεν υπάρχει δικαίωμα πρόσβασης σε αυτόν τον φάκελο ή αρχείο.\r\nΔιάλεξε άλλον φάκελο (π.χ. Επιφάνεια Εργασίας ή Έγγραφα).";
-            if (ex is PathTooLongException || low.Contains("path too long"))
-                return "Η διαδρομή του αρχείου είναι υπερβολικά μεγάλη για τα Windows.\r\nΔοκίμασε εξαγωγή σε πιο σύντομο φάκελο (π.χ. C:\\Temp).";
+            if (ex is UnauthorizedAccessException || (ex.InnerException is UnauthorizedAccessException) || low.Contains("access to the path") || low.Contains("access is denied"))
+                return "Δεν υπάρχει δικαίωμα πρόσβασης σε αυτόν τον φάκελο ή αρχείο" + fileHint + ".\r\nΔιάλεξε άλλον φάκελο (π.χ. Επιφάνεια Εργασίας ή Έγγραφα).";
+            if (ex is PathTooLongException || (ex.InnerException is PathTooLongException) || low.Contains("path too long") || low.Contains("filename or extension is too long"))
+                return "Η διαδρομή του αρχείου είναι υπερβολικά μεγάλη για τα Windows" + fileHint + ".\r\nΔοκίμασε εξαγωγή ή αποθήκευση σε πιο σύντομο φάκελο (π.χ. C:\\Temp).";
             if (low.Contains("being used by another process") || low.Contains("sharing violation"))
-                return "Το αρχείο χρησιμοποιείται αυτή τη στιγμή από άλλο πρόγραμμα.\r\nΚλείσε το και δοκίμασε ξανά.";
+                return "Το αρχείο" + fileHint + " χρησιμοποιείται αυτή τη στιγμή από άλλο πρόγραμμα.\r\nΚλείσε το και δοκίμασε ξανά.";
             if (low.Contains("end of central directory") || low.Contains("corrupt") || low.Contains("truncated") || low.Contains("unrecognized archive format"))
                 return "Το συμπιεσμένο αρχείο φαίνεται κατεστραμμένο, ημιτελές ή μη υποστηριζόμενης μορφής.";
             return raw;
@@ -782,14 +1176,11 @@ namespace NillyZipPro
             ForeColor = dark ? Color.FromArgb(240, 244, 250) : Color.FromArgb(22, 24, 30);
             HandleCreated += delegate { Native.SetDarkTitlebar(Handle, dark); };
 
-            string first = sources[0].TrimEnd('\\', '/');
-            string parent = Path.GetDirectoryName(Path.GetFullPath(first));
-            string stem = sources.Length == 1
-                ? (Directory.Exists(first) ? Path.GetFileName(first) : Path.GetFileNameWithoutExtension(first))
-                : (Path.GetFileName(parent) + "_archive");
-            string defaultZip = Path.Combine(parent, stem + ".zip");
+            string first = ArchiveEngine.NormalizeInputPath(sources[0]) ?? sources[0].TrimEnd('\\', '/');
+            string defaultZip = ArchiveEngine.BuildDefaultArchivePath(sources, ".zip", true);
+            string defaultParent = Path.GetDirectoryName(defaultZip);
 
-            Label lblInfo = new Label { Left = 18, Top = 14, Width = 474, Height = 20, Text = "Επιλεγμένα στοιχεία: " + sources.Length + " (" + Path.GetFileName(first) + (sources.Length > 1 ? " …" : "") + ")" };
+            Label lblInfo = new Label { Left = 18, Top = 14, Width = 474, Height = 20, Text = "Επιλεγμένα στοιχεία: " + sources.Length + " (" + Path.GetFileName(first) + (sources.Length > 1 ? " …" : "") + ")", UseMnemonic = false };
             Label lblPath = new Label { Left = 18, Top = 44, Width = 140, Height = 18, Text = "Αρχείο προορισμού:" };
             _txtOut = new TextBox
             {
@@ -807,8 +1198,15 @@ namespace NillyZipPro
                 using (SaveFileDialog sfd = new SaveFileDialog())
                 {
                     sfd.Filter = "ZIP Archive (*.zip)|*.zip|7-Zip Archive (*.7z)|*.7z|TAR.GZ Archive (*.tar.gz)|*.tar.gz|TAR.ZST Archive (*.tar.zst)|*.tar.zst";
-                    sfd.FileName = Path.GetFileName(_txtOut.Text);
-                    sfd.InitialDirectory = Path.GetDirectoryName(_txtOut.Text);
+                    sfd.FilterIndex = _cmbFmt.SelectedIndex + 1;
+                    string cur = _txtOut.Text.Trim();
+                    try
+                    {
+                        sfd.FileName = string.IsNullOrEmpty(cur) ? Path.GetFileName(defaultZip) : Path.GetFileName(cur);
+                        string initDir = string.IsNullOrEmpty(cur) ? defaultParent : Path.GetDirectoryName(cur);
+                        if (!string.IsNullOrEmpty(initDir) && Directory.Exists(initDir)) sfd.InitialDirectory = initDir;
+                    }
+                    catch { }
                     if (sfd.ShowDialog(this) == DialogResult.OK) _txtOut.Text = sfd.FileName;
                 }
             };
@@ -822,7 +1220,11 @@ namespace NillyZipPro
                 string ext = _cmbFmt.SelectedIndex == 1 ? ".7z" : (_cmbFmt.SelectedIndex == 2 ? ".tar.gz" : (_cmbFmt.SelectedIndex == 3 ? ".tar.zst" : ".zip"));
                 string cur = _txtOut.Text.Trim();
                 if (!string.IsNullOrEmpty(cur))
-                    _txtOut.Text = Path.Combine(Path.GetDirectoryName(cur), ArchiveEngine.StripArchiveExts(Path.GetFileName(cur)) + ext);
+                {
+                    string dir = Path.GetDirectoryName(cur);
+                    string name = ArchiveEngine.StripArchiveExts(Path.GetFileName(cur)) + ext;
+                    _txtOut.Text = string.IsNullOrEmpty(dir) ? Path.Combine(defaultParent, name) : Path.Combine(dir, name);
+                }
             };
 
             Label lblLvl = new Label { Left = 258, Top = 104, Width = 160, Height = 18, Text = "Επίπεδο συμπίεσης (ZIP):" };
@@ -840,9 +1242,22 @@ namespace NillyZipPro
             btnOk.FlatAppearance.BorderSize = 0;
             btnOk.Click += delegate
             {
-                OutputPath = _txtOut.Text.Trim();
+                string rawOut = _txtOut.Text.Trim();
+                if (string.IsNullOrEmpty(rawOut)) return;
+                string selectedExt = _cmbFmt.SelectedIndex == 1 ? ".7z" : (_cmbFmt.SelectedIndex == 2 ? ".tar.gz" : (_cmbFmt.SelectedIndex == 3 ? ".tar.zst" : ".zip"));
+                if (string.IsNullOrEmpty(Path.GetDirectoryName(rawOut)))
+                    rawOut = Path.Combine(defaultParent, rawOut);
+                string curExt = ArchiveEngine.GetArchiveFormatExtension(rawOut);
+                if (!curExt.Equals(".zip", StringComparison.OrdinalIgnoreCase) &&
+                    !curExt.Equals(".7z", StringComparison.OrdinalIgnoreCase) &&
+                    !curExt.Equals(".tar.gz", StringComparison.OrdinalIgnoreCase) &&
+                    !curExt.Equals(".tar.zst", StringComparison.OrdinalIgnoreCase) &&
+                    !curExt.Equals(".tar", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawOut += selectedExt;
+                }
+                OutputPath = rawOut;
                 SelectedLevel = _cmbLevel.SelectedIndex == 1 ? CompressionLevel.Fastest : (_cmbLevel.SelectedIndex == 2 ? CompressionLevel.NoCompression : CompressionLevel.Optimal);
-                if (string.IsNullOrEmpty(OutputPath)) return;
                 DialogResult = DialogResult.OK;
                 Close();
             };
@@ -898,7 +1313,9 @@ namespace NillyZipPro
         private SplitContainer _split;
         private ProgressBar _prog;
 
-        public MainForm(string initialArchive)
+        public MainForm(string initialArchive) : this(initialArchive, null) { }
+
+        public MainForm(string initialArchive, string[] initialCompressPaths)
         {
             _dark = Program.ReadSuiteDark(true);
             Text = "NillyZip Pro — Nilly graphics";
@@ -928,6 +1345,8 @@ namespace NillyZipPro
                 Native.SetCueBanner(_txtSearch, "Αναζήτηση αρχείου… (Ctrl+F)");
                 if (!string.IsNullOrEmpty(initialArchive) && File.Exists(initialArchive))
                     OpenArchiveAsync(initialArchive);
+                else if (initialCompressPaths != null && initialCompressPaths.Length > 0)
+                    BeginInvoke((Action)delegate { PromptAndCreateArchive(initialCompressPaths); });
                 ThreadPool.QueueUserWorkItem(delegate { ArchiveEngine.CleanupOldDragDirs(15); });
                 Native.TrimWorkingSet();
             };
@@ -1173,9 +1592,15 @@ namespace NillyZipPro
             _emptyPanel = new Panel { Dock = DockStyle.Fill, AllowDrop = true };
             _emptyPanel.DragEnter += OnDragEnterHandler;
             _emptyPanel.DragDrop += OnDragDropHandler;
-            _emptyCard = new Panel { Width = 440, Height = 200 };
-            _lblEmptyHead = new Label { Left = 8, Top = 10, Width = 424, Height = 32, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 13.5f, FontStyle.Bold), Text = "Σύρε αρχεία ή φακέλους εδώ" };
-            _lblEmptySub = new Label { Left = 16, Top = 48, Width = 408, Height = 48, TextAlign = ContentAlignment.MiddleCenter, Font = FontUi, Text = "Άνοιγμα .zip, .rar, .7z, .tar, .gz, .xz, .zst, .cab — ή σύρε αρχεία για άμεση συμπίεση χωρίς διαφημίσεις & popups." };
+            _emptyCard = new Panel { Width = 440, Height = 200, AllowDrop = true };
+            _emptyCard.DragEnter += OnDragEnterHandler;
+            _emptyCard.DragDrop += OnDragDropHandler;
+            _lblEmptyHead = new Label { Left = 8, Top = 10, Width = 424, Height = 32, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 13.5f, FontStyle.Bold), Text = "Σύρε αρχεία ή φακέλους εδώ", AllowDrop = true };
+            _lblEmptyHead.DragEnter += OnDragEnterHandler;
+            _lblEmptyHead.DragDrop += OnDragDropHandler;
+            _lblEmptySub = new Label { Left = 16, Top = 48, Width = 408, Height = 48, TextAlign = ContentAlignment.MiddleCenter, Font = FontUi, Text = "Άνοιγμα .zip, .rar, .7z, .tar, .gz, .xz, .zst, .cab — ή σύρε αρχεία για άμεση συμπίεση χωρίς διαφημίσεις & popups.", AllowDrop = true };
+            _lblEmptySub.DragEnter += OnDragEnterHandler;
+            _lblEmptySub.DragDrop += OnDragDropHandler;
             _btnEmptyOpen = MkBtn("Άνοιγμα Αρχείου", 156, AkKind.Primary, AkIcon.Folder, delegate { BrowseOpenArchive(); });
             _btnEmptyOpen.Height = 36;
             _btnEmptyNew = MkBtn("Δημιουργία ZIP / 7Z", 174, AkKind.Secondary, AkIcon.Plus, delegate { CreateNewArchiveInteractive(); });
@@ -1843,6 +2268,7 @@ namespace NillyZipPro
                             if (openFolder && Directory.Exists(destDir))
                                 Program.OpenFolderSmart(destDir);
                         }
+                        Native.TrimWorkingSet();
                     });
                 }
                 catch { }
@@ -1889,6 +2315,7 @@ namespace NillyZipPro
                             SetBusy(false, null);
                             if (err != null) MessageBox.Show(this, err, "NillyZip Pro", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                             else OpenArchiveAsync(outPath);
+                            Native.TrimWorkingSet();
                         });
                     }
                     catch { }
@@ -1906,14 +2333,41 @@ namespace NillyZipPro
                 ofd.Title = "Προσθήκη αρχείων στο " + Path.GetFileName(_currentArchive);
                 ofd.Multiselect = true;
                 if (ofd.ShowDialog(this) != DialogResult.OK || ofd.FileNames.Length == 0) return;
+                AddFilesToOpenZipAsync(ofd.FileNames);
+            }
+        }
+
+        private void AddFilesToOpenZipAsync(string[] files)
+        {
+            if (_busy || files == null || files.Length == 0 || !ArchiveEngine.IsNativeZip(_currentArchive)) return;
+            string arch = _currentArchive;
+            string folder = _currentFolder;
+            SetBusy(true, "Προσθήκη " + files.Length + " στοιχείων στο " + Path.GetFileName(arch) + "...");
+            Thread th = new Thread(delegate()
+            {
+                int added = 0;
+                string err = null;
+                try { added = ArchiveEngine.AddFilesToZip(arch, files, folder, CompressionLevel.Optimal); }
+                catch (Exception ex) { err = ArchiveEngine.FriendlyError(ex); }
                 try
                 {
-                    int n = ArchiveEngine.AddFilesToZip(_currentArchive, ofd.FileNames, _currentFolder, CompressionLevel.Optimal);
-                    OpenArchiveAsync(_currentArchive);
-                    _lblStatus.Text = "✓ Προστέθηκαν " + n + " αρχεία.";
+                    BeginInvoke((Action)delegate
+                    {
+                        SetBusy(false, null);
+                        if (err != null)
+                        {
+                            MessageBox.Show(this, err, "NillyZip Pro", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                        OpenArchiveAsync(arch);
+                        _lblStatus.Text = "✓ Προστέθηκαν " + added + " αρχεία.";
+                        Native.TrimWorkingSet();
+                    });
                 }
-                catch (Exception ex) { MessageBox.Show(this, ArchiveEngine.FriendlyError(ex), "NillyZip Pro", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-            }
+                catch { }
+            });
+            th.IsBackground = true;
+            th.Start();
         }
 
         private void DeleteSelectedFromZip()
@@ -1954,6 +2408,7 @@ namespace NillyZipPro
                             return;
                         }
                         _lblStatus.Text = "✓ Επαληθεύτηκαν " + cnt + " αρχεία · SHA-256: " + hash.Substring(0, 16) + "...";
+                        Native.TrimWorkingSet();
                         if (MessageBox.Show(this,
                             "✓ Το αρχείο είναι 100% έγκυρο (" + cnt + " αρχεία επαληθεύτηκαν χωρίς σφάλματα)!\r\n\r\nSHA-256:\r\n" + hash + "\r\n\r\nΘες αντιγραφή του SHA-256 στο πρόχειρο;",
                             "NillyZip Pro — Έλεγχος Ακεραιότητας", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
@@ -1977,8 +2432,16 @@ namespace NillyZipPro
         private void OnDragDropHandler(object sender, DragEventArgs e)
         {
             if (_internalDrag || e.Data == null) return;
-            string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (files == null || files.Length == 0) return;
+            string[] rawFiles = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (rawFiles == null || rawFiles.Length == 0) return;
+            // Clone & defer via BeginInvoke so Windows Explorer OLE DoDragDrop returns immediately (zero Explorer freeze!)
+            string[] files = (string[])rawFiles.Clone();
+            BeginInvoke((Action)delegate { HandleDroppedFiles(files); });
+        }
+
+        private void HandleDroppedFiles(string[] files)
+        {
+            if (_busy || files == null || files.Length == 0) return;
             if (files.Length == 1 && File.Exists(files[0]) && ArchiveEngine.IsSupportedArchive(files[0]))
             {
                 OpenArchiveAsync(files[0]);
@@ -1991,8 +2454,7 @@ namespace NillyZipPro
                     "NillyZip Pro", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
                 if (dr == DialogResult.Yes)
                 {
-                    try { ArchiveEngine.AddFilesToZip(_currentArchive, files, _currentFolder, CompressionLevel.Optimal); OpenArchiveAsync(_currentArchive); }
-                    catch (Exception ex) { MessageBox.Show(this, ArchiveEngine.FriendlyError(ex), "NillyZip Pro", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                    AddFilesToOpenZipAsync(files);
                 }
                 else if (dr == DialogResult.No)
                 {
@@ -2045,6 +2507,7 @@ namespace NillyZipPro
         [STAThread]
         public static int Main(string[] args)
         {
+            Native.EnableLongPaths();
             try { Native.SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -2055,10 +2518,10 @@ namespace NillyZipPro
                     return RunSmokeTest(args.Length > 1 ? args[1] : null, args.Length > 2 ? args[2] : null);
 
                 if (args[0].Equals("--extract-here", StringComparison.OrdinalIgnoreCase) && args.Length > 1)
-                    return RunCliExtract(args[1], true);
+                    return RunCliExtract(RejoinIfSinglePath(args, 1), true);
 
                 if (args[0].Equals("--extract-folder", StringComparison.OrdinalIgnoreCase) && args.Length > 1)
-                    return RunCliExtract(args[1], false);
+                    return RunCliExtract(RejoinIfSinglePath(args, 1), false);
 
                 if (args[0].Equals("--compress", StringComparison.OrdinalIgnoreCase) && args.Length > 1)
                 {
@@ -2067,15 +2530,61 @@ namespace NillyZipPro
                     return RunCliCompress(srcs);
                 }
 
-                if (File.Exists(args[0]))
+                // Single supported archive -> open directly in viewer
+                if (args.Length == 1 && File.Exists(args[0]) && ArchiveEngine.IsSupportedArchive(args[0]))
                 {
                     Application.Run(SuiteUpdater.Attach(new MainForm(args[0]), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
+                    return 0;
+                }
+
+                // Multiple files/folders or non-archive item dragged onto exe/shortcut -> open compression dialog
+                string[] validPaths = ResolveCliSourcePaths(args);
+                if (validPaths.Length == 1 && File.Exists(validPaths[0]) && ArchiveEngine.IsSupportedArchive(validPaths[0]))
+                {
+                    Application.Run(SuiteUpdater.Attach(new MainForm(validPaths[0]), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
+                    return 0;
+                }
+                if (validPaths.Length > 0)
+                {
+                    Application.Run(SuiteUpdater.Attach(new MainForm(null, validPaths), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
                     return 0;
                 }
             }
 
             Application.Run(SuiteUpdater.Attach(new MainForm(null), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
             return 0;
+        }
+
+        private static string RejoinIfSinglePath(string[] args, int startIdx)
+        {
+            if (args.Length - startIdx <= 1) return args[startIdx];
+            if (File.Exists(args[startIdx]) || Directory.Exists(args[startIdx])) return args[startIdx];
+            string[] tail = new string[args.Length - startIdx];
+            Array.Copy(args, startIdx, tail, 0, tail.Length);
+            string joined = string.Join(" ", tail);
+            return (File.Exists(joined) || Directory.Exists(joined)) ? joined : args[startIdx];
+        }
+
+        private static string[] ResolveCliSourcePaths(string[] rawArgs)
+        {
+            if (rawArgs == null || rawArgs.Length == 0) return new string[0];
+            List<string> valid = new List<string>();
+            bool allExist = true;
+            for (int i = 0; i < rawArgs.Length; i++)
+            {
+                string a = (rawArgs[i] ?? "").Trim().Trim('"');
+                if (File.Exists(a) || Directory.Exists(a))
+                    valid.Add(a);
+                else
+                    allExist = false;
+            }
+            if (!allExist && rawArgs.Length > 1)
+            {
+                string joined = string.Join(" ", rawArgs).Trim().Trim('"');
+                if (File.Exists(joined) || Directory.Exists(joined))
+                    return new string[] { joined };
+            }
+            return valid.ToArray();
         }
 
         internal static bool ReadSuiteDark(bool fallback)
@@ -2140,19 +2649,125 @@ namespace NillyZipPro
             }
         }
 
+        private static bool AcquireMutex(Mutex m, int timeoutMs)
+        {
+            try { return m.WaitOne(timeoutMs); }
+            catch (AbandonedMutexException) { return true; }
+        }
+
+        // Aggregates simultaneous Explorer right-click multi-select invocations into ONE single archive batch!
+        private static string[] CollectExplorerCompressBatch(string singlePath)
+        {
+            string normPath = ArchiveEngine.NormalizeInputPath(singlePath);
+            if (string.IsNullOrEmpty(normPath)) return new string[0];
+
+            string queueFile = Path.Combine(Path.GetTempPath(), "NillyZipPro_CliBatch_v1.queue");
+            bool isLeader = false;
+
+            using (Mutex qMtx = new Mutex(false, "Local\\NillyZipPro_CliQueue_v1"))
+            using (Mutex lMtx = new Mutex(false, "Local\\NillyZipPro_CliLeader_v1"))
+            {
+                if (!AcquireMutex(qMtx, 10000))
+                    return new string[] { normPath };
+
+                try
+                {
+                    File.AppendAllText(queueFile, normPath + "\n", new UTF8Encoding(false));
+                    isLeader = AcquireMutex(lMtx, 0);
+                }
+                finally
+                {
+                    qMtx.ReleaseMutex();
+                }
+
+                if (!isLeader)
+                    return null; // Handed off cleanly to the active leader process!
+
+                try
+                {
+                    int startTick = Environment.TickCount;
+                    int lastChangeTick = startTick;
+                    int lastCount = 1;
+
+                    while (true)
+                    {
+                        Thread.Sleep(30);
+                        int curCount = lastCount;
+                        if (AcquireMutex(qMtx, 2000))
+                        {
+                            try
+                            {
+                                if (File.Exists(queueFile))
+                                    curCount = File.ReadAllLines(queueFile, Encoding.UTF8).Length;
+                            }
+                            finally { qMtx.ReleaseMutex(); }
+                        }
+                        int now = Environment.TickCount;
+                        if (curCount != lastCount)
+                        {
+                            lastCount = curCount;
+                            lastChangeTick = now;
+                        }
+                        if (unchecked(now - lastChangeTick) >= 260 || unchecked(now - startTick) >= 2000)
+                            break;
+                    }
+
+                    List<string> batch = new List<string>();
+                    HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (AcquireMutex(qMtx, 10000))
+                    {
+                        try
+                        {
+                            if (File.Exists(queueFile))
+                            {
+                                string[] lines = File.ReadAllLines(queueFile, Encoding.UTF8);
+                                for (int i = 0; i < lines.Length; i++)
+                                {
+                                    string item = ArchiveEngine.NormalizeInputPath(lines[i]);
+                                    if (!string.IsNullOrEmpty(item) && (File.Exists(item) || Directory.Exists(item)) && seen.Add(item))
+                                        batch.Add(item);
+                                }
+                                try { File.Delete(queueFile); } catch { }
+                            }
+                            if (seen.Add(normPath) && (File.Exists(normPath) || Directory.Exists(normPath)))
+                                batch.Add(normPath);
+                            // Release leader inside queue lock so next right-click starts a clean batch
+                            lMtx.ReleaseMutex();
+                            isLeader = false;
+                        }
+                        finally { qMtx.ReleaseMutex(); }
+                    }
+                    return batch.ToArray();
+                }
+                finally
+                {
+                    if (isLeader)
+                    {
+                        try { lMtx.ReleaseMutex(); } catch { }
+                    }
+                }
+            }
+        }
+
         private static int RunCliCompress(string[] srcs)
         {
             try
             {
-                string first = Path.GetFullPath(srcs[0].TrimEnd('\\', '/'));
-                string parent = Path.GetDirectoryName(first);
-                string stem = srcs.Length == 1
-                    ? (Directory.Exists(first) ? Path.GetFileName(first) : Path.GetFileNameWithoutExtension(first))
-                    : (Path.GetFileName(parent) + "_archive");
-                string outZip = Path.Combine(parent, stem + ".zip");
-                int n = 1;
-                while (File.Exists(outZip)) outZip = Path.Combine(parent, stem + "_" + (n++) + ".zip");
-                ArchiveEngine.CreateZipFromPaths(outZip, srcs, CompressionLevel.Optimal, null);
+                string[] resolved = ResolveCliSourcePaths(srcs);
+                if (resolved.Length == 0)
+                    throw new InvalidOperationException("Δεν επιλέχθηκαν αρχεία για συμπίεση.");
+
+                string[] targets = resolved;
+                if (resolved.Length == 1)
+                {
+                    targets = CollectExplorerCompressBatch(resolved[0]);
+                    if (targets == null) return 0; // Follower process handed off to batch leader
+                }
+                if (targets.Length == 0)
+                    throw new InvalidOperationException("Δεν επιλέχθηκαν αρχεία για συμπίεση.");
+
+                string outZip = ArchiveEngine.BuildDefaultArchivePath(targets, ".zip", true);
+                ArchiveEngine.CreateZipFromPaths(outZip, targets, CompressionLevel.Optimal, null);
                 return 0;
             }
             catch (Exception ex)
@@ -2250,6 +2865,31 @@ namespace NillyZipPro
                 sb.AppendLine("7Z_OK=" + sevenZOk);
                 if (ArchiveEngine.TarExePath != null && (!sevenZOk || !sevenZDragOk))
                     throw new InvalidDataException("7Z drag-out test failed.");
+
+                // 4b. Test multi-file ZIP (multiple files, empty folder, duplicate names across dirs, open ReadWrite file)
+                string multiDir1 = Path.Combine(temp, "Multi A");
+                string multiDir2 = Path.Combine(temp, "Multi B");
+                string emptyDir = Path.Combine(temp, "EmptyFolder");
+                Directory.CreateDirectory(multiDir1);
+                Directory.CreateDirectory(multiDir2);
+                Directory.CreateDirectory(emptyDir);
+                string mf1 = Path.Combine(multiDir1, "shared.txt");
+                string mf2 = Path.Combine(multiDir2, "shared.txt");
+                string mfOpen = Path.Combine(multiDir1, "open_rw.txt");
+                File.WriteAllText(mf1, "from A", Encoding.UTF8);
+                File.WriteAllText(mf2, "from B", Encoding.UTF8);
+                File.WriteAllText(mfOpen, "open content", Encoding.UTF8);
+                string multiZip = Path.Combine(temp, "MultiTest.zip");
+                using (FileStream hold = new FileStream(mfOpen, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    ArchiveEngine.CreateZipFromPaths(multiZip, new string[] { mf1, mf2, mfOpen, emptyDir }, CompressionLevel.Optimal, null);
+                }
+                List<ArchiveEntryItem> multiItems = ArchiveEngine.ListEntries(multiZip);
+                HashSet<string> multiNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < multiItems.Count; i++) multiNames.Add(multiItems[i].FullPath);
+                bool multiOk = multiItems.Count == 4 && multiNames.Count == 4;
+                sb.AppendLine("MULTI_FILE_ZIP_OK=" + multiOk + " | COUNT=" + multiItems.Count);
+                if (!multiOk) throw new InvalidDataException("Multi-file ZIP test failed.");
 
                 // 5. Open GUI, load archive, capture preview PNG & measure RAM
                 using (MainForm f = new MainForm(null))
