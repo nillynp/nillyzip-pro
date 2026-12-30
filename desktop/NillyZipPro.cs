@@ -1,6 +1,6 @@
-// ============================================================================
-// NillyZip Pro v1.2.6 — Ultra-Light Native Archive Manager for Windows 10/11
-// created by Nilly graphics (Sotiris Christos) — https://nillygraphics.com/
+﻿// ============================================================================
+// NillyZip Pro v1.3.0 — Ultra-Light Native Archive Manager for Windows 10/11
+// created by Nilly graphics — https://nillygraphics.com/
 // Strictly C# 5 compatible (.NET Framework 4.x csc.exe — 0 external DLLs)
 // Native ZIP + Windows 11 libarchive (RAR, 7Z, TAR, GZ, XZ, BZ2, ZST, CAB)
 // ============================================================================
@@ -23,13 +23,13 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("NillyZip Pro")]
-[assembly: AssemblyDescription("Ultra-Light Native Archive Manager (ZIP, RAR, 7Z, TAR, GZ, XZ, ZST) — created by Nilly graphics (Sotiris Christos)")]
-[assembly: AssemblyCompany("Nilly graphics (Sotiris Christos) — https://nillygraphics.com/")]
+[assembly: AssemblyDescription("Ultra-Light Native Archive Manager (ZIP, RAR, 7Z, TAR, GZ, XZ, ZST) — created by Nilly graphics")]
+[assembly: AssemblyCompany("Nilly graphics — https://nillygraphics.com/")]
 [assembly: AssemblyProduct("NillyZip Pro")]
-[assembly: AssemblyCopyright("Copyright (c) 2026 Nilly graphics (Sotiris Christos) — https://nillygraphics.com/")]
-[assembly: AssemblyTrademark("Nilly graphics / Nillygraphics — Sotiris Christos")]
-[assembly: AssemblyVersion("1.2.6.0")]
-[assembly: AssemblyFileVersion("1.2.6.0")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 Nilly graphics — https://nillygraphics.com/")]
+[assembly: AssemblyTrademark("Nilly graphics / Nillygraphics")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace NillyZipPro
 {
@@ -359,9 +359,10 @@ namespace NillyZipPro
             }
         }
 
+        internal static string Workspace="guest";
         public static string DragTempRoot
         {
-            get { return Path.Combine(Path.GetTempPath(), "NillyZipDrag"); }
+            get { return Path.Combine(Path.GetTempPath(), "NillyZipDrag",Workspace); }
         }
 
         public static void CleanupOldDragDirs(int olderThanMinutes)
@@ -1185,7 +1186,7 @@ namespace NillyZipPro
             _txtOut = new TextBox
             {
                 Left = 18, Top = 66, Width = 384, Height = 25, Text = defaultZip, BorderStyle = BorderStyle.FixedSingle,
-                BackColor = dark ? Color.FromArgb(30, 33, 40) : Color.White, ForeColor = ForeColor
+                BackColor = dark ? Color.FromArgb(31, 33, 40) : Color.White, ForeColor = ForeColor
             };
             Button btnBrowse = new Button
             {
@@ -1280,8 +1281,20 @@ namespace NillyZipPro
     // ========================================================================
     // MAIN WINDOW — NILLY SUITE DARK / LIGHT STUDIO UI
     // ========================================================================
-    internal sealed class MainForm : Form
+    internal sealed partial class MainForm : Form
     {
+        private void FitZipColumns(object sender, EventArgs e)
+        {
+                int cw = _list.ClientSize.Width;
+                if (cw <= 240 || _list.Columns.Count < 5) return;
+                int c1 = 100, c2 = cw<380?0:118, c3 = cw<580?0:84, c4 = cw<660?0:158;
+                int c0 = Math.Max(125, cw - c1 - c2 - c3 - c4 - 1);
+                _list.BeginUpdate(); try { _list.Columns[0].Width = c0;
+                _list.Columns[1].Width = c1;
+                _list.Columns[2].Width = c2;
+                _list.Columns[3].Width = c3;
+                _list.Columns[4].Width = c4; } finally { _list.EndUpdate(); }
+        }
         private static readonly Font FontBrand = new Font("Segoe UI", 11.2f, FontStyle.Bold);
         private static readonly Font FontSub = new Font("Segoe UI", 7.8f);
         private static readonly Font FontPill = new Font("Segoe UI", 8.4f, FontStyle.Bold);
@@ -1302,8 +1315,8 @@ namespace NillyZipPro
         private Bitmap _logoBmp;
         private Image _previewImg;
 
-        private Panel _header, _leftBrand, _pathBar, _footer, _previewPanel, _emptyPanel, _emptyCard;
-        private Label _lblTitle, _lblSub, _lblPath, _lblStatus, _lblCredit, _lblPrevTitle, _lblEmptyHead, _lblEmptySub;
+        private Panel _header, _pathBar, _footer, _previewPanel, _emptyPanel, _emptyCard;
+        private Label _lblPath, _lblStatus, _lblCredit, _lblPrevTitle, _lblEmptyHead, _lblEmptySub;
         private TextBox _txtSearch, _txtPreview;
         private PictureBox _picPreview;
         private AkButton _btnOpen, _btnNew, _btnExtract, _btnSmartExt, _btnAdd, _btnDel, _btnTest, _btnTheme, _btnUp, _btnEmptyOpen, _btnEmptyNew;
@@ -1317,10 +1330,11 @@ namespace NillyZipPro
 
         public MainForm(string initialArchive, string[] initialCompressPaths)
         {
-            _dark = Program.ReadSuiteDark(true);
-            Text = "NillyZip Pro — Nilly graphics";
-            Size = new Size(1060, 660);
-            MinimumSize = new Size(660, 440);
+            Profile=new ZipProfile();_signed=Profile.Member;_dark=Profile.Options.Dark;
+            _sortCol=Profile.Options.Column; _sortAsc=Profile.Options.Asc; ArchiveEngine.Workspace=Profile.TempScope;
+            Text="NillyZip Pro";
+            Size = new Size(1160, 710);
+            MinimumSize = new Size(720, 490);
             StartPosition = FormStartPosition.CenterScreen;
             KeyPreview = true;
             AllowDrop = true;
@@ -1342,7 +1356,7 @@ namespace NillyZipPro
 
             Shown += delegate
             {
-                Native.SetCueBanner(_txtSearch, "Αναζήτηση αρχείου… (Ctrl+F)");
+                Native.SetCueBanner(_txtSearch, "Αναζήτηση…");
                 if (!string.IsNullOrEmpty(initialArchive) && File.Exists(initialArchive))
                     OpenArchiveAsync(initialArchive);
                 else if (initialCompressPaths != null && initialCompressPaths.Length > 0)
@@ -1353,6 +1367,7 @@ namespace NillyZipPro
 
             FormClosed += delegate
             {
+                if(_signed && !Profile.ReloadProfile){SyncOptions();Profile.SaveSettings();}
                 // Clean up only completed drag staging folders older than 15s so active Explorer async copies never fail
                 DateTime now = DateTime.UtcNow;
                 for (int i = 0; i < _dragTempDirs.Count; i++)
@@ -1424,6 +1439,7 @@ namespace NillyZipPro
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
+            if (_busy) {base.OnKeyDown(e);return;}
             if (e.Control && e.KeyCode == Keys.O) { e.SuppressKeyPress = true; BrowseOpenArchive(); return; }
             if (e.Control && e.KeyCode == Keys.N) { e.SuppressKeyPress = true; CreateNewArchiveInteractive(); return; }
             if (e.Control && e.KeyCode == Keys.E) { e.SuppressKeyPress = true; ExtractInteractive(false); return; }
@@ -1433,7 +1449,7 @@ namespace NillyZipPro
                 e.SuppressKeyPress = true;
                 _list.BeginUpdate();
                 for (int i = 0; i < _list.Items.Count; i++) _list.Items[i].Selected = true;
-                _list.EndUpdate();
+                _list.EndUpdate(); FitZipColumns(null, EventArgs.Empty);
                 return;
             }
             if (e.Control && e.KeyCode == Keys.C && _list.Focused && _list.SelectedItems.Count > 0)
@@ -1452,35 +1468,35 @@ namespace NillyZipPro
         {
             // 1. Responsive Ariakit Top Toolbar Header (auto-adapts 1-row wide / 2-row narrow — zero clipping!)
             _header = new Panel { Dock = DockStyle.Top, Height = 54 };
-            _leftBrand = new Panel { Location = new Point(14, 10), Size = new Size(176, 34) };
-            PictureBox picLogo = new PictureBox { Left = 0, Top = 2, Width = 30, Height = 30, Image = _logoBmp, SizeMode = PictureBoxSizeMode.Zoom };
-            _lblTitle = new Label { Left = 38, Top = 0, Width = 136, Height = 20, Font = FontBrand, Text = "NillyZip Pro", UseMnemonic = false };
-            _lblSub = new Label { Left = 39, Top = 20, Width = 136, Height = 14, Font = FontSub, Text = "ZIP · RAR · 7Z · TAR", UseMnemonic = false };
-            _leftBrand.Controls.AddRange(new Control[] { picLogo, _lblTitle, _lblSub });
+
+
+
+
+
 
             _btnOpen = MkBtn("Άνοιγμα", 94, AkKind.Secondary, AkIcon.Folder, delegate { BrowseOpenArchive(); });
-            _btnNew = MkBtn("Συμπίεση", 98, AkKind.Secondary, AkIcon.Plus, delegate { CreateNewArchiveInteractive(); });
-            _btnExtract = MkBtn("Εξαγωγή...", 108, AkKind.Primary, AkIcon.Download, delegate { ExtractInteractive(false); });
-            _btnSmartExt = MkBtn("Εξαγωγή Εδώ", 118, AkKind.AccentOutline, AkIcon.Down, delegate { SmartExtractHereAsync(); });
+            _btnNew = MkBtn("Νέο αρχείο", 115, AkKind.Secondary, AkIcon.Plus, delegate { CreateNewArchiveInteractive(); });
+            _btnExtract = MkBtn("Εξαγωγή…", 108, AkKind.Primary, AkIcon.Download, delegate { ExtractInteractive(false); });
+            _btnSmartExt = MkBtn("Εξαγωγή εδώ", 134, AkKind.AccentOutline, AkIcon.Down, delegate { SmartExtractHereAsync(); });
             _btnAdd = MkBtn("Προσθήκη", 98, AkKind.Secondary, AkIcon.Plus, delegate { AddFilesToOpenZip(); });
-            _btnDel = MkBtn("Διαγρ.", 82, AkKind.Danger, AkIcon.Trash, delegate { DeleteSelectedFromZip(); });
+            _btnDel = MkBtn("Διαγραφή", 109, AkKind.Danger, AkIcon.Trash, delegate { DeleteSelectedFromZip(); });
             _btnTest = MkBtn("Έλεγχος", 88, AkKind.Secondary, AkIcon.Check, delegate { TestCurrentArchiveAsync(); });
-            _btnTheme = MkBtn("", 34, AkKind.Secondary, AkIcon.Sun, delegate { _dark = !_dark; ApplyTheme(); });
+            _btnTheme = MkBtn("",36,AkKind.Secondary,AkIcon.Sun,delegate{ChangeTheme();});
 
-            _header.Controls.AddRange(new Control[] { _leftBrand, _btnOpen, _btnNew, _btnExtract, _btnSmartExt, _btnAdd, _btnDel, _btnTest, _btnTheme });
+            _header.Controls.AddRange(new Control[] { _btnOpen, _btnNew, _btnExtract, _btnSmartExt, _btnAdd, _btnDel, _btnTest });
             _header.Paint += delegate(object s, PaintEventArgs pe)
             {
-                using (Pen p = new Pen(_dark ? Color.FromArgb(54, 57, 61) : Color.FromArgb(222, 226, 232)))
+                using (Pen p = new Pen(_dark ? Color.FromArgb(52, 57, 69) : Color.FromArgb(222, 226, 232)))
                     pe.Graphics.DrawLine(p, 0, _header.Height - 1, _header.Width, _header.Height - 1);
             };
             _header.Resize += delegate { LayoutResponsiveHeader(); _header.Invalidate(); };
 
             // 2. Path & Search Bar
-            _pathBar = new Panel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(14, 6, 14, 6) };
+            _pathBar = new Panel { Dock = DockStyle.Top, Height = 46, Padding = new Padding(16, 8, 16, 8) };
             _btnUp = MkBtn("Πάνω", 76, AkKind.Secondary, AkIcon.Up, delegate { NavigateUp(); });
             _btnUp.Dock = DockStyle.Left;
-            _lblPath = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(10, 0, 10, 0), Font = FontUi, UseMnemonic = false, Text = "Σύρε οποιοδήποτε .zip / .rar / .7z / .tar ή αρχεία για συμπίεση" };
-            _txtSearch = new TextBox { Dock = DockStyle.Right, Width = 210, BorderStyle = BorderStyle.FixedSingle, Font = FontUi };
+            _lblPath = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(10, 0, 10, 0), Font = FontUi, UseMnemonic = false, Text = "Σύρε οποιοδήποτε .zip / .rar / .7z / .tar ή αρχεία για συμπίεση" };
+            _txtSearch = new TextBox { Dock = DockStyle.Right, Width = 244, BorderStyle = BorderStyle.FixedSingle, Font = FontUi };
             _txtSearch.TextChanged += delegate { PopulateCurrentView(); };
             _pathBar.Paint += delegate(object s, PaintEventArgs pe)
             {
@@ -1489,28 +1505,28 @@ namespace NillyZipPro
             };
             _pathBar.Controls.Add(_lblPath);
             _pathBar.Controls.Add(_btnUp);
-            _pathBar.Controls.Add(_txtSearch);
+            CreateSearchBox();
 
             // 3. Footer Status + Progress + SEO Credit
-            _footer = new Panel { Dock = DockStyle.Bottom, Height = 28, Padding = new Padding(14, 2, 14, 2) };
+            _footer = new Panel { Dock = DockStyle.Bottom, Height = 36, Padding = new Padding(14, 2, 14, 2) };
             _footer.Paint += delegate(object s, PaintEventArgs pe)
             {
-                using (Pen p = new Pen(_dark ? Color.FromArgb(54, 57, 61) : Color.FromArgb(222, 226, 232)))
+                using (Pen p = new Pen(_dark ? Color.FromArgb(52, 57, 69) : Color.FromArgb(222, 226, 232)))
                     pe.Graphics.DrawLine(p, 0, 0, _footer.Width, 0);
             };
-            _lblStatus = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = FontFooter, UseMnemonic = false, Text = "Έτοιμο · 0 MB background RAM" };
+            _lblStatus = new Label { Dock=DockStyle.Fill,AutoEllipsis=true, TextAlign=ContentAlignment.MiddleLeft,Font=FontFooter,UseMnemonic=false,Text="ZIP   ·   RAR   ·   7Z   ·   TAR   ·   GZ" };
             _prog = new ProgressBar { Dock = DockStyle.Right, Width = 130, Visible = false, Style = ProgressBarStyle.Continuous };
-            _lblCredit = new Label { Dock = DockStyle.Right, Width = 365, TextAlign = ContentAlignment.MiddleRight, Font = FontFooter, Cursor = Cursors.Hand, UseMnemonic = false, Text = "created by Nilly graphics (Sotiris Christos) · nillygraphics.com" };
-            _lblCredit.Click += delegate { try { Process.Start(new ProcessStartInfo("https://nillygraphics.com/") { UseShellExecute = true }); } catch { } };
+            _lblCredit = new Label {Dock=DockStyle.Right,Width=254,TextAlign=ContentAlignment.MiddleRight,Font=FontFooter,UseMnemonic=false};
+
             _footer.Controls.Add(_lblStatus);
             _footer.Controls.Add(_prog);
             _footer.Controls.Add(_lblCredit);
 
             // 4. Split View: Virtual File Table (Left) + Live Preview Pane (Right)
-            _split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = 4, FixedPanel = FixedPanel.Panel2, Width = 1040, Height = 500 };
+            _split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = 4, FixedPanel = FixedPanel.Panel2, Width = 1140, Height = 500 };
             _split.Panel1MinSize = 320;
             _split.Panel2MinSize = 200;
-            _split.SplitterDistance = 740;
+            _split.SplitterDistance = 822;
 
             _list = new DoubleBufferedListView
             {
@@ -1519,7 +1535,7 @@ namespace NillyZipPro
             };
             _list.DrawColumnHeader += delegate(object s, DrawListViewColumnHeaderEventArgs e)
             {
-                Color hdrBg = _dark ? Color.FromArgb(30, 33, 40) : Color.FromArgb(234, 238, 245);
+                Color hdrBg = _dark ? Color.FromArgb(31, 33, 40) : Color.FromArgb(234, 238, 245);
                 Color hdrFg = _dark ? Color.FromArgb(170, 178, 194) : Color.FromArgb(60, 68, 82);
                 Color hdrDiv = _dark ? Color.FromArgb(46, 50, 60) : Color.FromArgb(210, 216, 226);
                 using (SolidBrush br = new SolidBrush(hdrBg)) e.Graphics.FillRectangle(br, e.Bounds);
@@ -1533,8 +1549,9 @@ namespace NillyZipPro
                 Rectangle tr = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 14), e.Bounds.Height);
                 TextRenderer.DrawText(e.Graphics, e.Header.Text, FontPill, tr, hdrFg, fl);
             };
-            _list.DrawItem += delegate(object s, DrawListViewItemEventArgs e) { e.DrawDefault = true; };
-            _list.DrawSubItem += delegate(object s, DrawListViewSubItemEventArgs e) { e.DrawDefault = true; };
+            _list.DrawItem += delegate(object s, DrawListViewItemEventArgs e) { e.DrawDefault = false; };
+            _list.DrawSubItem += DrawEntry;
+            _list.SmallImageList=new ImageList{ImageSize=new Size(16,34)};
             _list.Columns.Add("Όνομα", 340);
             _list.Columns.Add("Μέγεθος", 95, HorizontalAlignment.Right);
             _list.Columns.Add("Συμπιεσμένο", 104, HorizontalAlignment.Right);
@@ -1548,20 +1565,20 @@ namespace NillyZipPro
                 UpdateSortHeaders();
                 PopulateCurrentView();
             };
-            EventHandler fitZipCols = delegate
-            {
-                int cw = _list.ClientSize.Width;
-                if (cw <= 320 || _list.Columns.Count < 5) return;
-                int c1 = 92, c2 = 100, c3 = 66, c4 = 152;
-                int c0 = Math.Max(140, cw - c1 - c2 - c3 - c4 - 2);
-                _list.Columns[0].Width = c0;
-                _list.Columns[1].Width = c1;
-                _list.Columns[2].Width = c2;
-                _list.Columns[3].Width = c3;
-                _list.Columns[4].Width = c4;
-            };
-            _list.Resize += fitZipCols;
-            _list.HandleCreated += fitZipCols;
+            _list.Resize += FitZipColumns;
+            _list.HandleCreated += FitZipColumns;
+
+
+
+
+
+
+
+
+
+
+
+
             _list.DoubleClick += delegate { OnListDoubleClick(); };
             _list.SelectedIndexChanged += delegate { UpdatePreviewAndButtons(); };
             _list.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) OnListDoubleClick(); };
@@ -1592,34 +1609,35 @@ namespace NillyZipPro
             _emptyPanel = new Panel { Dock = DockStyle.Fill, AllowDrop = true };
             _emptyPanel.DragEnter += OnDragEnterHandler;
             _emptyPanel.DragDrop += OnDragDropHandler;
-            _emptyCard = new Panel { Width = 440, Height = 200, AllowDrop = true };
+            _emptyCard = new Panel { Width = 540, Height = 270, AllowDrop = true };
             _emptyCard.DragEnter += OnDragEnterHandler;
             _emptyCard.DragDrop += OnDragDropHandler;
-            _lblEmptyHead = new Label { Left = 8, Top = 10, Width = 424, Height = 32, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 13.5f, FontStyle.Bold), Text = "Σύρε αρχεία ή φακέλους εδώ", AllowDrop = true };
+            _lblEmptyHead = new Label { Left = 8, Top = 10, Width = 424, Height = 32, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 16f, FontStyle.Bold), Text = "Σύρε αρχεία ή φακέλους εδώ", AllowDrop = true };
             _lblEmptyHead.DragEnter += OnDragEnterHandler;
             _lblEmptyHead.DragDrop += OnDragDropHandler;
-            _lblEmptySub = new Label { Left = 16, Top = 48, Width = 408, Height = 48, TextAlign = ContentAlignment.MiddleCenter, Font = FontUi, Text = "Άνοιγμα .zip, .rar, .7z, .tar, .gz, .xz, .zst, .cab — ή σύρε αρχεία για άμεση συμπίεση χωρίς διαφημίσεις & popups.", AllowDrop = true };
+            _lblEmptySub = new Label { Left = 16, Top = 48, Width = 408, Height = 48, TextAlign = ContentAlignment.MiddleCenter, Font = FontUi, Text = "Δες τα περιεχόμενα ενός αρχείου ή δημιούργησε ένα νέο ZIP ή 7Z.", AllowDrop = true };
             _lblEmptySub.DragEnter += OnDragEnterHandler;
             _lblEmptySub.DragDrop += OnDragDropHandler;
-            _btnEmptyOpen = MkBtn("Άνοιγμα Αρχείου", 156, AkKind.Primary, AkIcon.Folder, delegate { BrowseOpenArchive(); });
+            _btnEmptyOpen = MkBtn("Άνοιγμα αρχείου", 156, AkKind.Primary, AkIcon.Folder, delegate { BrowseOpenArchive(); });
             _btnEmptyOpen.Height = 36;
-            _btnEmptyNew = MkBtn("Δημιουργία ZIP / 7Z", 174, AkKind.Secondary, AkIcon.Plus, delegate { CreateNewArchiveInteractive(); });
+            _btnEmptyNew = MkBtn("Νέα συμπίεση", 174, AkKind.Secondary, AkIcon.Plus, delegate { CreateNewArchiveInteractive(); });
             _btnEmptyNew.Height = 36;
             _emptyCard.Controls.AddRange(new Control[] { _lblEmptyHead, _lblEmptySub, _btnEmptyOpen, _btnEmptyNew });
             _emptyPanel.Controls.Add(_emptyCard);
+            _emptyCard.Paint+=DrawWelcome;
             EventHandler layoutEmpty = delegate
             {
-                int cw = Math.Min(450, Math.Max(300, _emptyPanel.ClientSize.Width - 20));
+                int cw = Math.Min(540, Math.Max(300, _emptyPanel.ClientSize.Width - 20));
                 _emptyCard.Width = cw;
-                _lblEmptyHead.SetBounds(8, 10, cw - 16, 30);
-                _lblEmptySub.SetBounds(12, 46, cw - 24, 52);
+                _lblEmptyHead.SetBounds(8, 104, cw - 16, 38);
+                _lblEmptySub.SetBounds(12, 144, cw - 24, 42);
                 int gap = 10;
-                int bw1 = Math.Min(156, (cw - 24 - gap) / 2);
+                int bw1 = Math.Min(178, (cw - 24 - gap) / 2);
                 int bw2 = Math.Min(174, (cw - 24 - gap) - bw1);
                 int bx = (cw - (bw1 + gap + bw2)) / 2;
-                _btnEmptyOpen.SetBounds(bx, 112, bw1, 36);
-                _btnEmptyNew.SetBounds(bx + bw1 + gap, 112, bw2, 36);
-                _emptyCard.Height = 168;
+                _btnEmptyOpen.SetBounds(bx, 201, bw1, 42);
+                _btnEmptyNew.SetBounds(bx + bw1 + gap, 201, bw2, 42);
+                _emptyCard.Height = 266;
                 _emptyCard.Left = Math.Max(0, (_emptyPanel.ClientSize.Width - _emptyCard.Width) / 2);
                 _emptyCard.Top = Math.Max(0, (_emptyPanel.ClientSize.Height - _emptyCard.Height) / 2);
             };
@@ -1628,17 +1646,18 @@ namespace NillyZipPro
             _emptyPanel.BringToFront();
 
             // Right Live Preview Pane
-            _previewPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10), AllowDrop = true };
+            _previewPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(18,12,18,14), AllowDrop = true };
             _previewPanel.DragEnter += OnDragEnterHandler;
             _previewPanel.DragDrop += OnDragDropHandler;
-            _lblPrevTitle = new Label { Dock = DockStyle.Top, Height = 26, Font = FontPill, TextAlign = ContentAlignment.MiddleLeft, Text = "Προεπισκόπηση", UseMnemonic = false };
+            _lblPrevTitle = new Label { Dock = DockStyle.Top, Height = 38, AutoEllipsis=true, Font = FontPill, TextAlign = ContentAlignment.MiddleLeft, Text = "Προεπισκόπηση", UseMnemonic = false };
             _txtPreview = new TextBox
             {
-                Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.None,
                 WordWrap = true, BorderStyle = BorderStyle.None, Font = FontMono,
-                Text = "Επίλεξε αρχείο για άμεση προεπισκόπηση, ή σύρε αρχεία/φακέλους έξω στον Windows Explorer (ή Ctrl+C → Ctrl+V)."
+                Text="Επίλεξε ένα αρχείο από τη λίστα."
             };
             _picPreview = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, Visible = false };
+            _txtPreview.TextChanged+=delegate{SizePreviewText();};_txtPreview.Resize+=delegate{SizePreviewText();};
             _previewPanel.Controls.Add(_txtPreview);
             _previewPanel.Controls.Add(_picPreview);
             _previewPanel.Controls.Add(_lblPrevTitle);
@@ -1649,7 +1668,7 @@ namespace NillyZipPro
             Controls.Add(_footer);
             Controls.Add(_pathBar);
             Controls.Add(_header);
-
+            BuildSuiteBar();Controls.Add(_brand);
             Resize += delegate { LayoutResponsiveHeader(); layoutEmpty(null, EventArgs.Empty); };
             LayoutResponsiveHeader();
             layoutEmpty(null, EventArgs.Empty);
@@ -1658,55 +1677,68 @@ namespace NillyZipPro
 
         private void LayoutResponsiveHeader()
         {
-            if (_header == null || _leftBrand == null) return;
-            int w = Math.Max(620, _header.ClientSize.Width);
-            int pad = 14, gap = 6;
-            _leftBrand.Location = new Point(pad, 10);
-
-            AkButton[] all = new AkButton[] { _btnOpen, _btnNew, _btnExtract, _btnSmartExt, _btnAdd, _btnDel, _btnTest, _btnTheme };
-            int totalBtnsW = 0;
-            for (int i = 0; i < all.Length; i++) totalBtnsW += all[i].Width + (i > 0 ? gap : 0);
-
-            if (w >= pad + _leftBrand.Width + 16 + totalBtnsW + pad)
-            {
-                if (_header.Height != 54) _header.Height = 54;
-                int rx = w - pad, y = 13;
-                for (int i = all.Length - 1; i >= 0; i--)
-                {
-                    rx -= all[i].Width;
-                    all[i].Location = new Point(rx, y);
-                    rx -= gap;
-                }
+            if(_header==null||_togglePreview==null)return;
+            int w=_header.ClientSize.Width, left=16, y=10;
+            bool compact=w<830;
+            _btnDel.Width=compact?38:109;_btnDel.Text=compact?"":"Διαγραφή";_btnDel.Hint="Διαγραφή";
+            _btnTest.Width=compact?38:88;_btnTest.Text=compact?"":"Έλεγχος";_btnTest.Hint="Έλεγχος αρχείου";
+            _btnAdd.Width=compact?38:98;_btnAdd.Text=compact?"":"Προσθήκη";_btnAdd.Hint="Προσθήκη αρχείων";
+            foreach(var b in new[]{_btnOpen,_btnNew,_btnExtract,_btnSmartExt,_btnAdd,_btnDel,_btnTest}){
+                if(left+b.Width>w-14){left=16;y+=42;}
+                b.SetBounds(left,y,b.Width,34);left+=b.Width+8;
             }
-            else
-            {
-                if (_header.Height != 88) _header.Height = 88;
-                int y1 = 13, y2 = 50;
-                AkButton[] r1 = new AkButton[] { _btnOpen, _btnNew, _btnExtract, _btnTheme };
-                int rx = w - pad;
-                for (int i = r1.Length - 1; i >= 0; i--)
-                {
-                    rx -= r1[i].Width;
-                    r1[i].Location = new Point(rx, y1);
-                    rx -= gap;
-                }
-                AkButton[] r2 = new AkButton[] { _btnSmartExt, _btnAdd, _btnDel, _btnTest };
-                int lx = pad;
-                for (int i = 0; i < r2.Length; i++)
-                {
-                    r2[i].Location = new Point(lx, y2);
-                    lx += r2[i].Width + gap;
-                }
-            }
-            if (_lblCredit != null) _lblCredit.Visible = (w >= 700);
-            if (_txtSearch != null) _txtSearch.Width = Math.Max(140, Math.Min(210, w / 4));
+            if(_header.Height!=y+44)_header.Height=y+44;
+            _searchFrame.Width=Math.Min(266,w/3);
+            _lblCredit.Visible=w>=750;
+            ArrangePreview();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
         }
 
         private static AkButton MkBtn(string txt, int w, AkKind kind, AkIcon icon, EventHandler click)
         {
             AkButton b = new AkButton();
             b.Kind = kind; b.Icon = icon;
-            b.Text = txt; b.Width = w; b.Height = 28;
+            b.Text = txt; b.Width = w; b.Height = 30;b.Radius=9;
             b.Font = FontPill;
             b.Margin = new Padding(3, 1, 3, 0);
             b.Click += click;
@@ -1716,13 +1748,13 @@ namespace NillyZipPro
         public void ApplyTheme()
         {
             Native.SetDarkTitlebar(Handle, _dark);
-            Color bgMain = _dark ? Color.FromArgb(29, 31, 32) : Color.FromArgb(248, 249, 250);
-            Color bgTop = _dark ? Color.FromArgb(34, 36, 38) : Color.White;
-            Color bgWell = _dark ? Color.FromArgb(24, 26, 27) : Color.White;
-            Color bgBar = _dark ? Color.FromArgb(31, 33, 35) : Color.FromArgb(240, 242, 245);
+            Color bgMain = _dark ? Color.FromArgb(20, 21, 25) : Color.FromArgb(248, 249, 250);
+            Color bgTop = _dark ? Color.FromArgb(30, 32, 39) : Color.White;
+            Color bgWell = _dark ? Color.FromArgb(20, 21, 25) : Color.White;
+            Color bgBar = _dark ? Color.FromArgb(26, 27, 33) : Color.FromArgb(240, 242, 245);
             Color fgMain = _dark ? Color.FromArgb(242, 244, 247) : Color.FromArgb(26, 29, 33);
-            Color fgMuted = _dark ? Color.FromArgb(154, 160, 168) : Color.FromArgb(95, 104, 116);
-            Color border = _dark ? Color.FromArgb(54, 57, 61) : Color.FromArgb(214, 220, 228);
+            Color fgMuted = _dark ? Color.FromArgb(166, 177, 196) : Color.FromArgb(95, 104, 116);
+            Color border = _dark ? Color.FromArgb(52, 57, 69) : Color.FromArgb(214, 220, 228);
             Color orange = _dark ? Color.FromArgb(252, 150, 31) : Color.FromArgb(224, 118, 12);
 
             BackColor = bgMain;
@@ -1740,8 +1772,8 @@ namespace NillyZipPro
             _txtSearch.BackColor = bgWell;
             _txtSearch.ForeColor = fgMain;
 
-            _lblTitle.ForeColor = fgMain;
-            _lblSub.ForeColor = fgMuted;
+
+
             _lblPath.ForeColor = fgMain;
             _lblStatus.ForeColor = fgMuted;
             _lblCredit.ForeColor = orange;
@@ -1756,7 +1788,7 @@ namespace NillyZipPro
                 allBtns[i].Dark = _dark;
                 allBtns[i].Invalidate();
             }
-            _header.Invalidate();
+            SetPalette(); _header.Invalidate();
             _pathBar.Invalidate();
             _footer.Invalidate();
             if (_ctxList != null)
@@ -1777,6 +1809,7 @@ namespace NillyZipPro
         {
             bool hasArch = !string.IsNullOrEmpty(_currentArchive) && File.Exists(_currentArchive);
             bool isZip = hasArch && ArchiveEngine.IsNativeZip(_currentArchive);
+            _btnDel.AccessibleName="Διαγραφή";_btnAdd.AccessibleName="Προσθήκη";_btnTest.AccessibleName="Έλεγχος αρχείου";
             _btnExtract.Enabled = hasArch && !_busy;
             _btnSmartExt.Enabled = hasArch && !_busy;
             _btnTest.Enabled = hasArch && !_busy;
@@ -1785,6 +1818,8 @@ namespace NillyZipPro
             _btnUp.Enabled = hasArch && !string.IsNullOrEmpty(_currentFolder);
             _list.Visible = hasArch;
             _emptyPanel.Visible = !hasArch;
+            _account.Enabled=!_busy;_btnOpen.Enabled=_btnNew.Enabled=_btnEmptyOpen.Enabled=_btnEmptyNew.Enabled=!_busy;
+            ArrangePreview();
         }
 
         private void SetBusy(bool busy, string msg)
@@ -1854,12 +1889,12 @@ namespace NillyZipPro
 
         private void PopulateCurrentView()
         {
-            _list.BeginUpdate();
+            _lblPrevTitle.Text="Προεπισκόπηση";_txtPreview.Text="Επίλεξε ένα αρχείο από τη λίστα.";_list.BeginUpdate();
             _list.Items.Clear();
 
             if (string.IsNullOrEmpty(_currentArchive))
             {
-                _list.EndUpdate();
+                _list.EndUpdate(); FitZipColumns(null, EventArgs.Empty);
                 return;
             }
 
@@ -1904,7 +1939,7 @@ namespace NillyZipPro
                     string folderName = sl > 0 ? rem.Substring(0, sl) : rem;
                     if (shownFolders.Add(folderName))
                     {
-                        ListViewItem lvi = new ListViewItem("▸  " + folderName);
+                        ListViewItem lvi = new ListViewItem("" + folderName);
                         lvi.SubItems.Add("Φάκελος");
                         lvi.SubItems.Add("");
                         lvi.SubItems.Add("");
@@ -1950,7 +1985,7 @@ namespace NillyZipPro
 
             if (!searching && !string.IsNullOrEmpty(_currentFolder))
             {
-                ListViewItem upRow = new ListViewItem("↩  ..");
+                ListViewItem upRow = new ListViewItem("..");
                 upRow.SubItems.Add("Επάνω φάκελος");
                 upRow.SubItems.Add("");
                 upRow.SubItems.Add("");
@@ -1961,7 +1996,7 @@ namespace NillyZipPro
             }
             for (int i = 0; i < folderRows.Count; i++) _list.Items.Add(folderRows[i]);
             for (int i = 0; i < fileRows.Count; i++) _list.Items.Add(fileRows[i]);
-            _list.EndUpdate();
+            _list.EndUpdate(); FitZipColumns(null, EventArgs.Empty);
 
             string archName = Path.GetFileName(_currentArchive);
             _lblPath.Text = string.IsNullOrEmpty(_currentFolder) ? archName : (archName + "  ›  " + _currentFolder.Replace("/", "  ›  "));
@@ -1974,7 +2009,7 @@ namespace NillyZipPro
 
         private ListViewItem MakeFileRow(ArchiveEntryItem it, bool showFullPath)
         {
-            ListViewItem lvi = new ListViewItem("   " + (showFullPath ? it.FullPath : it.Name));
+            ListViewItem lvi = new ListViewItem((showFullPath ? it.FullPath : it.Name));
             lvi.SubItems.Add(FormatBytes(it.UncompressedSize));
             lvi.SubItems.Add(it.CompressedSize >= 0 ? FormatBytes(it.CompressedSize) : "—");
             string ratio = (it.UncompressedSize > 0 && it.CompressedSize >= 0)
@@ -2020,7 +2055,7 @@ namespace NillyZipPro
             if (string.IsNullOrEmpty(_currentArchive) || item == null) return;
             try
             {
-                string tmpDir = Path.Combine(Path.GetTempPath(), "NillyZipPreview");
+                string tmpDir = Path.Combine(Path.GetTempPath(), "NillyZipPreview",ArchiveEngine.Workspace,Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(tmpDir);
                 string outFile;
                 if (ArchiveEngine.IsNativeZip(_currentArchive))
@@ -2145,7 +2180,7 @@ namespace NillyZipPro
             _picPreview.Visible = false;
             _txtPreview.Visible = true;
 
-            if (_list.SelectedItems.Count != 1) return;
+            if (_list.SelectedItems.Count != 1) {_lblPrevTitle.Text="Προεπισκόπηση"; _txtPreview.Text=_list.SelectedItems.Count==0?"Επίλεξε ένα αρχείο από τη λίστα.":_list.SelectedItems.Count+" επιλεγμένα στοιχεία"; return;}
             if ((_list.SelectedItems[0].Tag as string) == "UP")
             {
                 _lblPrevTitle.Text = "Επάνω φάκελος (..)";
@@ -2495,6 +2530,7 @@ namespace NillyZipPro
         {
             if (disposing)
             {
+                if(Profile!=null)Profile.Dispose(); if(_list!=null && !_list.IsDisposed && _list.SmallImageList!=null)_list.SmallImageList.Dispose();
                 if (_logoBmp != null) { _logoBmp.Dispose(); _logoBmp = null; }
                 if (_previewImg != null) { _previewImg.Dispose(); _previewImg = null; }
             }
@@ -2527,13 +2563,13 @@ namespace NillyZipPro
                 {
                     string[] srcs = new string[args.Length - 1];
                     Array.Copy(args, 1, srcs, 0, srcs.Length);
-                    return RunCliCompress(srcs);
+                    using(var profile=new ZipProfile()){ArchiveEngine.Workspace=profile.TempScope;return RunCliCompress(srcs);}
                 }
 
                 // Single supported archive -> open directly in viewer
                 if (args.Length == 1 && File.Exists(args[0]) && ArchiveEngine.IsSupportedArchive(args[0]))
                 {
-                    Application.Run(SuiteUpdater.Attach(new MainForm(args[0]), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
+                RunWindow(args[0],null);
                     return 0;
                 }
 
@@ -2541,17 +2577,17 @@ namespace NillyZipPro
                 string[] validPaths = ResolveCliSourcePaths(args);
                 if (validPaths.Length == 1 && File.Exists(validPaths[0]) && ArchiveEngine.IsSupportedArchive(validPaths[0]))
                 {
-                    Application.Run(SuiteUpdater.Attach(new MainForm(validPaths[0]), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
+                RunWindow(validPaths[0],null);
                     return 0;
                 }
                 if (validPaths.Length > 0)
                 {
-                    Application.Run(SuiteUpdater.Attach(new MainForm(null, validPaths), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
+                RunWindow(null, validPaths);
                     return 0;
                 }
             }
 
-            Application.Run(SuiteUpdater.Attach(new MainForm(null), "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
+                RunWindow(null,null);
             return 0;
         }
 
@@ -2587,21 +2623,34 @@ namespace NillyZipPro
             return valid.ToArray();
         }
 
-        internal static bool ReadSuiteDark(bool fallback)
-        {
-            try
-            {
-                string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"NillySuite\suite.theme");
-                if (File.Exists(p))
-                {
-                    string s = File.ReadAllText(p, Encoding.ASCII).Trim();
-                    if (s.Equals("light", StringComparison.OrdinalIgnoreCase)) return false;
-                    if (s.Equals("dark", StringComparison.OrdinalIgnoreCase)) return true;
+        private static void RunWindow(string archive,string[] files){
+            bool reload;
+            do {
+                using(var window=new MainForm(archive,files)){
+#if PREVIEW
+                    Application.Run(window);
+#else
+                    Application.Run(SuiteUpdater.Attach(window, "nillyzip-pro", "NillyZip-Pro", "Install_NillyZipPro.ps1"));
+#endif
+                    reload=window.ReloadProfile;
                 }
-            }
-            catch { }
-            return fallback;
+                archive=null;files=null;
+            }while(reload);
         }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
         internal static void OpenFolderSmart(string dir)
         {
@@ -2661,11 +2710,11 @@ namespace NillyZipPro
             string normPath = ArchiveEngine.NormalizeInputPath(singlePath);
             if (string.IsNullOrEmpty(normPath)) return new string[0];
 
-            string queueFile = Path.Combine(Path.GetTempPath(), "NillyZipPro_CliBatch_v1.queue");
+            string queueFile = Path.Combine(Path.GetTempPath(), "NillyZipPro_CliBatch_v2_"+ArchiveEngine.Workspace+".queue");
             bool isLeader = false;
 
-            using (Mutex qMtx = new Mutex(false, "Local\\NillyZipPro_CliQueue_v1"))
-            using (Mutex lMtx = new Mutex(false, "Local\\NillyZipPro_CliLeader_v1"))
+            using (Mutex qMtx = new Mutex(false, "Local\\NillyZipPro_CliQueue_v2_"+ArchiveEngine.Workspace))
+            using (Mutex lMtx = new Mutex(false, "Local\\NillyZipPro_CliLeader_v2_"+ArchiveEngine.Workspace))
             {
                 if (!AcquireMutex(qMtx, 10000))
                     return new string[] { normPath };
@@ -2787,10 +2836,10 @@ namespace NillyZipPro
                 string srcDir = Path.Combine(temp, "Πρότζεκτ_Nilly");
                 Directory.CreateDirectory(Path.Combine(srcDir, "Έγγραφα"));
                 string txtFile = Path.Combine(srcDir, "Έγγραφα", "Προσφορά.txt");
-                string sampleText = "NillyZip Pro — created by Nilly graphics (Sotiris Christos) — https://nillygraphics.com/\r\nΕλληνικά UTF-8 OK!";
+                string sampleText = "NillyZip Pro — created by Nilly graphics — https://nillygraphics.com/\r\nΕλληνικά UTF-8 OK!";
                 File.WriteAllText(txtFile, sampleText, Encoding.UTF8);
                 string jsonFile = Path.Combine(srcDir, "manifest.json");
-                File.WriteAllText(jsonFile, "{\"app\":\"NillyZip Pro\",\"author\":\"Nilly graphics (Sotiris Christos)\"}", Encoding.UTF8);
+                File.WriteAllText(jsonFile, "{\"app\":\"NillyZip Pro\",\"author\":\"Nilly graphics\"}", Encoding.UTF8);
 
                 // 1. Create & test native ZIP
                 string zipPath = Path.Combine(temp, "NillyTest.zip");
@@ -3660,7 +3709,7 @@ namespace NillyZipPro
             public void Show(AkButton anchor, string text)
             {
                 if (_anchor != null) Hide(_anchor);
-                _tip.BackColor = anchor.Dark ? System.Drawing.Color.FromArgb(34, 36, 38) : System.Drawing.Color.White;
+                _tip.BackColor = anchor.Dark ? System.Drawing.Color.FromArgb(30, 32, 39) : System.Drawing.Color.White;
                 _tip.ForeColor = anchor.Dark ? System.Drawing.Color.FromArgb(242, 244, 247) : System.Drawing.Color.FromArgb(26, 29, 33);
                 _anchor = anchor;
                 _shownAt = System.Environment.TickCount;
@@ -3705,7 +3754,7 @@ namespace NillyZipPro
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            System.Drawing.Color parentBg = Parent != null ? Parent.BackColor : (Dark ? System.Drawing.Color.FromArgb(29, 31, 32) : System.Drawing.Color.FromArgb(248, 249, 250));
+            System.Drawing.Color parentBg = Parent != null ? Parent.BackColor : (Dark ? System.Drawing.Color.FromArgb(20, 21, 25) : System.Drawing.Color.FromArgb(248, 249, 250));
             g.Clear(parentBg);
 
             System.Drawing.Color accent = Dark ? System.Drawing.Color.FromArgb(252, 150, 31) : System.Drawing.Color.FromArgb(224, 118, 12);
@@ -3715,7 +3764,7 @@ namespace NillyZipPro
             System.Drawing.Color border = Dark ? System.Drawing.Color.FromArgb(58, 62, 66) : System.Drawing.Color.FromArgb(210, 216, 224);
             System.Drawing.Color borderHov = Dark ? System.Drawing.Color.FromArgb(84, 89, 95) : System.Drawing.Color.FromArgb(176, 184, 196);
             System.Drawing.Color fgMain = Dark ? System.Drawing.Color.FromArgb(242, 244, 247) : System.Drawing.Color.FromArgb(26, 29, 33);
-            System.Drawing.Color fgMuted = Dark ? System.Drawing.Color.FromArgb(154, 160, 168) : System.Drawing.Color.FromArgb(95, 104, 116);
+            System.Drawing.Color fgMuted = Dark ? System.Drawing.Color.FromArgb(166, 177, 196) : System.Drawing.Color.FromArgb(95, 104, 116);
             System.Drawing.Color fgDis = Dark ? System.Drawing.Color.FromArgb(92, 97, 104) : System.Drawing.Color.FromArgb(170, 178, 188);
 
             bool en = Enabled;
