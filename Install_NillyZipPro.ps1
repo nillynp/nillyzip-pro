@@ -33,7 +33,7 @@ if ($needBuild) {
     if (-not (Test-Path $csc)) { throw 'Δεν βρέθηκε ο .NET Framework 4.x C# compiler (csc.exe).' }
     Write-Host '  [1/3] Μεταγλώττιση NillyZipPro.exe (Native Windows Archive Manager)...' -ForegroundColor Yellow
     $cscArgs = @(
-        '/nologo', '/target:winexe', '/optimize+', '/debug-', '/filealign:512', '/utf8output', '/platform:anycpu', "/out:$exePath",
+        '/noconfig', '/nologo', '/target:winexe', '/optimize+', '/debug-', '/filealign:512', '/utf8output', '/platform:anycpu', "/out:$exePath",
         '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
         '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll'
     )

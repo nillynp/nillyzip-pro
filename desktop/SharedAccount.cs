@@ -211,6 +211,45 @@ namespace NillyHub
         {
             while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
         }
+
+        public static string SerializeStringMap(Dictionary<string, string> map)
+        {
+            StringBuilder sb = new StringBuilder(128);
+            sb.Append('{');
+            bool first = true;
+            if (map != null)
+            {
+                foreach (KeyValuePair<string, string> kv in map)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    AppendJsonString(sb, kv.Key ?? "");
+                    sb.Append(':');
+                    AppendJsonString(sb, kv.Value ?? "");
+                }
+            }
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        private static void AppendJsonString(StringBuilder sb, string s)
+        {
+            sb.Append('"');
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '"') sb.Append("\\\"");
+                else if (c == '\\') sb.Append("\\\\");
+                else if (c == '\b') sb.Append("\\b");
+                else if (c == '\f') sb.Append("\\f");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\t') sb.Append("\\t");
+                else if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                else sb.Append(c);
+            }
+            sb.Append('"');
+        }
     }
 
     // ========================================================================
@@ -576,17 +615,34 @@ namespace NillyHub
         public static bool Remembered { get { return File.Exists(SessionFile); } }
         public static void Forget()
         {
-            if (Remembered) File.Delete(SessionFile);
+            if (!Remembered) return;
+            try
+            {
+                long len = new FileInfo(SessionFile).Length;
+                if (len > 0 && len <= 4096)
+                {
+                    using (var fs = new FileStream(SessionFile, FileMode.Open, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] zeros = new byte[len];
+                        fs.Write(zeros, 0, zeros.Length);
+                        fs.Flush();
+                    }
+                }
+            }
+            catch { }
+            try { if (File.Exists(SessionFile)) File.Delete(SessionFile); } catch { }
         }
         public static void Remember(string token,string scope)
         {
             if (!Regex.IsMatch(token,@"\A[a-f0-9]{64}\z") || !Regex.IsMatch(scope,@"\A[a-f0-9]{64}\z")) throw new InvalidDataException();
-            var value=token+"|"+scope+"|"+DateTime.UtcNow.AddDays(14).AddMinutes(-1).Ticks;
-            byte[] data=ProtectedData.Protect(Encoding.ASCII.GetBytes(value),null,DataProtectionScope.CurrentUser);
+            byte[] plain=Encoding.ASCII.GetBytes(token+"|"+scope+"|"+DateTime.UtcNow.AddDays(14).AddMinutes(-1).Ticks);
+            byte[] data;
+            try { data=ProtectedData.Protect(plain,null,DataProtectionScope.CurrentUser); }
+            finally { Array.Clear(plain,0,plain.Length); }
             Directory.CreateDirectory(Path.GetDirectoryName(SessionFile));
             var temp=SessionFile+"."+Guid.NewGuid().ToString("N");
             try { File.WriteAllBytes(temp,data); if(Remembered) File.Replace(temp,SessionFile,null); else File.Move(temp,SessionFile); }
-            finally { if(File.Exists(temp)) File.Delete(temp); }
+            finally { Array.Clear(data,0,data.Length); if(File.Exists(temp)) File.Delete(temp); }
         }
         public static string Load() { string scope; return Load(out scope); }
         public static string Load(out string scope)
@@ -596,8 +652,11 @@ namespace NillyHub
             try
             {
                 if (new FileInfo(SessionFile).Length>4096) return "";
-                string t=Encoding.ASCII.GetString(ProtectedData.Unprotect(File.ReadAllBytes(SessionFile),null,DataProtectionScope.CurrentUser));
-                var parts=t.Split('|');
+                byte[] cipher=File.ReadAllBytes(SessionFile);
+                byte[] plain=ProtectedData.Unprotect(cipher,null,DataProtectionScope.CurrentUser);
+                string[] parts;
+                try { parts=Encoding.ASCII.GetString(plain).Split('|'); }
+                finally { Array.Clear(plain,0,plain.Length); }
                 long ticks;
                 if (parts.Length==3 && Regex.IsMatch(parts[0],@"\A[a-f0-9]{64}\z") &&
                     Regex.IsMatch(parts[1],@"\A[a-f0-9]{64}\z") && long.TryParse(parts[2],out ticks) &&
@@ -609,21 +668,28 @@ namespace NillyHub
             return "";
         }
 
+        private static void ConfigureTls()
+        {
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)12288 | SecurityProtocolType.Tls12; }
+            catch { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
+        }
+
         public static Dictionary<string, object> Post(string action, Dictionary<string,string> data)
         {
-            // Older .NET Framework defaults can reject HTTPS before GitHubClient is initialized.
-            if (ServicePointManager.SecurityProtocol != 0 && (ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls12) == 0)
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            ConfigureTls();
             var req=(HttpWebRequest)WebRequest.Create("https://nillygraphics.com/wp-json/nillyhub/v1/"+action);
-            req.Method="POST"; req.AllowAutoRedirect=false;
+            req.Method="POST"; req.AllowAutoRedirect=false; req.UseDefaultCredentials=false;
             req.Timeout=req.ReadWriteTimeout=15000;
             req.ContentType="application/json; charset=utf-8";
             req.UserAgent=Assembly.GetExecutingAssembly().GetName().Name+"/"+Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
             req.CachePolicy=new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore);
-            var json=new System.Web.Script.Serialization.JavaScriptSerializer();
-            byte[] payload=Encoding.UTF8.GetBytes(json.Serialize(data));
+            byte[] payload=Encoding.UTF8.GetBytes(MiniJson.SerializeStringMap(data));
             req.ContentLength=payload.Length;
-            using (var stream=req.GetRequestStream()) stream.Write(payload,0,payload.Length);
+            try
+            {
+                using (var stream=req.GetRequestStream()) stream.Write(payload,0,payload.Length);
+            }
+            finally { Array.Clear(payload,0,payload.Length); }
             HttpWebResponse response;
             try { response=(HttpWebResponse)req.GetResponse(); }
             catch(WebException ex)
@@ -680,8 +746,8 @@ namespace NillyHub
         private readonly LinkLabel terms;
         private readonly Action<string,string> save;
         private readonly Func<string,Dictionary<string,string>,Dictionary<string,object>> post;
-        private string token,email="",challenge="";
-        private bool signup,pending;
+        private string token,email="",challenge="",role="";
+        private bool signup,pending,googleChecked;
         private string registration="";
         private readonly float scale;
         private readonly bool dark;
@@ -773,19 +839,25 @@ namespace NillyHub
             };
             AcceptButton=submit;
             Shown+=delegate {
-                if(token.Length>0) Request("session"); else input.Focus();
-                ThreadPool.QueueUserWorkItem(delegate {
-                    try {
-                        var result=post("google-status",new Dictionary<string,string>());
-                        if((string)result["status"]=="ready")BeginInvoke(new Action(delegate {
-                            if(IsDisposed||Disposing)return;
-                            googleReady=true;
-                            if(!pending && token=="" && challenge=="" && registration==""){email=input.Text;Render("");input.SelectionStart=input.TextLength;}
-                        }));
-                    } catch { }
-                });
+                if(token.Length>0) Request("session");
+                else { input.Focus(); ProbeGoogle(); }
             };
             Render("");
+        }
+        private void ProbeGoogle()
+        {
+            if(googleChecked) return;
+            googleChecked=true;
+            ThreadPool.QueueUserWorkItem(delegate {
+                try {
+                    var result=post("google-status",new Dictionary<string,string>());
+                    if((string)result["status"]=="ready")BeginInvoke(new Action(delegate {
+                        if(IsDisposed||Disposing)return;
+                        googleReady=true;
+                        if(!pending && token=="" && challenge=="" && registration==""){email=input.Text;Render("");input.SelectionStart=input.TextLength;}
+                    }));
+                } catch { }
+            });
         }
         private void SwitchMode(bool create)
         {
@@ -811,7 +883,7 @@ namespace NillyHub
             heading.Text=consent?"Ολοκλήρωση εγγραφής":member?"Ο λογαριασμός μου":browser?"Σύνδεση με Google":verify?"Έλεγξε το email σου":signup?"Δημιουργία λογαριασμού":"Καλώς ήρθες";
             int top=tabs?151:86;
             heading.SetBounds(x,Px(top),w,Px(38));
-            notice.Text=consent?"Η ταυτότητά σου επιβεβαιώθηκε. Αποδέξου τους όρους για να δημιουργήσεις λογαριασμό και να συνδεθείς.":member?"Nilly Graphics  /  "+Application.ProductName:browser?"Ολοκλήρωσε τη σύνδεση στον browser και γράψε εδώ τον κωδικό που εμφανίζεται στο nillygraphics.com.":verify?"Στείλαμε έναν κωδικό στο "+email:
+            notice.Text=consent?"Η ταυτότητά σου επιβεβαιώθηκε. Αποδέξου τους όρους για να δημιουργήσεις λογαριασμό και να συνδεθείς.":member?("Nilly Graphics  /  "+Application.ProductName+(role=="admin"?"  ·  Διαχειριστής":"")):browser?"Ολοκλήρωσε τη σύνδεση στον browser και γράψε εδώ τον κωδικό που εμφανίζεται στο nillygraphics.com.":verify?"Στείλαμε έναν κωδικό στο "+email:
                 googleReady?(signup?"Δημιούργησε δωρεάν λογαριασμό με το email σου ή με Google.":"Συνδέσου με κωδικό μίας χρήσης στο email σου ή με τον λογαριασμό σου Google."):
                 signup?"Με το email σου δημιουργείς δωρεάν λογαριασμό Nilly Graphics.":"Συνδέσου με τον λογαριασμό Nilly Graphics μέσω email, χωρίς κωδικό πρόσβασης.";
             int noticeHeight=consent?68:verify?68:member?32:50;
@@ -837,20 +909,22 @@ namespace NillyHub
             y+=65;
             google.Visible=tabs&&googleReady;
             if(tabs&&googleReady){google.SetBounds(x,Px(y+25),w,Px(48));y+=80;}
-            status.SetBounds(x,Px(y),w,Px(44));
             status.TextAlign=ContentAlignment.MiddleCenter;
             status.ForeColor=muted;
             status.Text=message.Length>0?message:member?"":verify?"Ο κωδικός ισχύει για 10 λεπτά.":signup?googleReady?"Για την εγγραφή χρειάζεται επιβεβαίωση.":"Θα λάβεις έναν κωδικό επιβεβαίωσης στο email σου.":"Οι δωρεάν λήψεις είναι διαθέσιμες και χωρίς σύνδεση.";
+            int statusH=Math.Max(Px(46),TextRenderer.MeasureText(status.Text.Length>0?status.Text:" ",small,new Size(Math.Max(1,w),int.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix).Height+Px(12));
+            status.SetBounds(x,Px(y),w,statusH);
+            int belowStatus=Px(y)+statusH+Px(8);
             terms.Visible=tabs||consent;
-            terms.SetBounds(x,Px(y+48),w,Px(26));
+            terms.SetBounds(x,belowStatus,w,Px(26));
             change.Visible=!tabs&&!consent;
             change.Text=member?"Ανανέωση στοιχείων":browser?"Επιστροφή":"Αλλαγή email";
             change.Icon=member?AkIcon.Refresh:AkIcon.ChevLeft;
-            change.SetBounds(x,Px(y+46),w,Px(34));
+            change.SetBounds(x,belowStatus,w,Px(36));
             int old=Height;
-            Height=Px(y+99);
+            Height=belowStatus+(change.Visible?Px(36):Px(26))+Px(20);
             if(Visible && Owner!=null) { var area=Screen.FromControl(Owner).WorkingArea; Top=Math.Max(area.Top,Math.Min(area.Bottom-Height,Top+(old-Height)/2)); }
-            using(var path=IconLoader.RoundRectF(0,0,Width,Height,Px(20))) Region=new Region(path);
+            using(var path=IconLoader.RoundRectF(0,0,Width,Height,Px(20))) { var prev=Region; Region=new Region(path); if(prev!=null) prev.Dispose(); }
             if(!member && !consent && IsHandleCreated){input.Focus();input.SelectAll();}
             Invalidate(true);
         }
@@ -965,12 +1039,16 @@ namespace NillyHub
                         Render("Ισχύει για 10 λεπτά. Για νέο κωδικό επίλεξε Αλλαγή email μετά από ένα λεπτό."); break;
                     case "signed_in":
                         if(action=="verify" || action=="google-exchange" || action=="complete-signup") { browserProof=registration="";string session=(string)answer["token"]; save(session,(string)answer["scope"]); token=session; }
-                        email=(string)answer["email"]; challenge=""; signup=false;
+                        email=(string)answer["email"];
+                        object roleObj;
+                        role=(answer.TryGetValue("role",out roleObj) && (roleObj as string)=="admin")?"admin":"";
+                        challenge=""; signup=false;
                         if(action!="session"){ DialogResult=DialogResult.OK; return; }
                         Render("Η σύνδεση αποθηκεύτηκε σε αυτόν τον λογαριασμό Windows για έως 14 ημέρες."); break;
                     case "expired":
                     case "signed_out":
-                        save("",""); token=email=challenge=""; signup=accept.Checked=false;
+                        save("",""); token=email=challenge=role=""; signup=accept.Checked=false;
+                        ProbeGoogle();
                         Render("Η σύνδεση έκλεισε."); break;
                     case "signup_needed":
                         string ticket=(string)answer["ticket"];
